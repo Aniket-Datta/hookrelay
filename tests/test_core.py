@@ -13,8 +13,12 @@ def test_tampered_or_old_signature_rejected():
 
 
 def test_backoff_grows_and_is_capped():
+    # Full jitter draws uniformly from [0, ceiling], so rand()=1 yields the ceiling
+    # and rand()=0 yields 0; the ceiling doubles per attempt and caps at MAX_DELAY.
     assert [backoff_seconds(n, lambda: 1) for n in (1, 2, 3)] == [2, 4, 8]
+    assert [backoff_seconds(n, lambda: 0) for n in (1, 2, 3)] == [0, 0, 0]
     assert backoff_seconds(50, lambda: 1) == 300
+    assert backoff_seconds(50, lambda: 0) == 0
 
 
 def test_status_transitions():

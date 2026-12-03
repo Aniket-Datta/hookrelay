@@ -20,9 +20,16 @@ def verify(secret: str, timestamp: int, body: bytes, signature: str,
 
 
 def backoff_seconds(attempt: int, rand=random.random) -> float:
-    """Exponential backoff with jitter. attempt starts at 1."""
+    """Exponential backoff with full jitter. attempt starts at 1.
+
+    The retry delay is drawn uniformly from [0, ceiling], where the ceiling
+    doubles each attempt and is capped at MAX_DELAY. Full jitter (AWS's
+    recommended variant) spreads retries across the whole window, which
+    de-synchronises many workers retrying a recovered endpoint better than
+    equal jitter.
+    """
     ceiling = min(MAX_DELAY, BASE_DELAY * 2 ** (attempt - 1))
-    return ceiling / 2 + rand() * ceiling / 2
+    return rand() * ceiling
 
 
 def next_status(ok: bool, attempts: int, max_attempts: int) -> str:
