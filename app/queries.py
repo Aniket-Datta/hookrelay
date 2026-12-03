@@ -1,0 +1,46 @@
+"""All SQL in one place."""
+
+INSERT_ENDPOINT = "INSERT INTO endpoints (url, secret) VALUES (%s, %s) RETURNING id"
+
+INSERT_EVENT = """
+INSERT INTO events (endpoint_id, idempotency_key, payload) VALUES (%s, %s, %s)
+ON CONFLICT (endpoint_id, idempotency_key) DO NOTHING
+RETURNING id
+"""
+
+FIND_EVENT = "SELECT id, payload FROM events WHERE endpoint_id = %s AND idempotency_key = %s"
+
+GET_EVENT = """
+SELECT id, status, attempts, last_status, last_error FROM events WHERE id = %s
+"""
+
+# SKIP LOCKED lets many workers claim different rows. For a 'delivering' row,
+# next_attempt_at is the lease expiry, so work from a crashed worker is retried.
+CLAIM = """
+UPDATE events e
+SET status = 'delivering', attempts = e.attempts + 1,
+    next_attempt_at = now() + interval '30 seconds'
+FROM endpoints p
+WHERE p.id = e.endpoint_id AND e.id = (
+    SELECT id FROM events
+    WHERE status IN ('pending', 'delivering') AND next_attempt_at <= now()
+    ORDER BY next_attempt_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+RETURNING e.id, e.payload, e.attempts, e.max_attempts, p.url, p.secret
+"""
+
+# Matching on attempts stops a slow worker from overwriting a newer claim.
+FINISH = """
+UPDATE events
+SET status = %s, last_status = %s, last_error = %s,
+    next_attempt_at = now() + make_interval(secs => %s)
+WHERE id = %s AND attempts = %s AND status = 'delivering'
+"""
+
+REPLAY = """
+UPDATE events SET status = 'pending', attempts = 0, next_attempt_at = now()
+WHERE id = %s AND status = 'dead'
+RETURNING id
+"""

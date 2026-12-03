@@ -1,0 +1,48 @@
+x-app: &app
+  build: .
+  restart: unless-stopped
+
+x-db-url: &db-url postgresql://hook:${POSTGRES_PASSWORD:?set it in .env}@db:5432/hook
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hook
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: hook
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hook -d hook"]
+      interval: 3s
+      retries: 20
+
+  api:
+    <<: *app
+    environment:
+      DATABASE_URL: *db-url
+      API_KEY: ${API_KEY:?set it in .env}
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 10
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    environment:
+      DATABASE_URL: *db-url
+    depends_on:
+      api: {condition: service_healthy}
+
+  receiver:
+    <<: *app
+    command: ["python", "receiver/receiver.py"]
+    environment:
+      FAIL_RATE: "0.5"
+
+volumes:
+  pgdata:

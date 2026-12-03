@@ -1,0 +1,9 @@
+# Normalize all text files to LF in the repo (this project runs in Linux Docker/CI).
+* text=auto eol=lf
+
+# Explicitly treat these as binary (never touch line endings).
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.pdf binary

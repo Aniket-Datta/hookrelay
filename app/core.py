@@ -1,0 +1,31 @@
+"""Pure logic: signing and retry timing. No I/O, so it is easy to test."""
+import hashlib
+import hmac
+import random
+
+BASE_DELAY = 2
+MAX_DELAY = 300
+
+
+def sign(secret: str, timestamp: int, body: bytes) -> str:
+    message = f"{timestamp}.".encode() + body
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def verify(secret: str, timestamp: int, body: bytes, signature: str,
+           now: int, tolerance: int = 300) -> bool:
+    if abs(now - timestamp) > tolerance:
+        return False
+    return hmac.compare_digest(sign(secret, timestamp, body), signature)
+
+
+def backoff_seconds(attempt: int, rand=random.random) -> float:
+    """Exponential backoff with jitter. attempt starts at 1."""
+    ceiling = min(MAX_DELAY, BASE_DELAY * 2 ** (attempt - 1))
+    return ceiling / 2 + rand() * ceiling / 2
+
+
+def next_status(ok: bool, attempts: int, max_attempts: int) -> str:
+    if ok:
+        return "delivered"
+    return "dead" if attempts >= max_attempts else "pending"

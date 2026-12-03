@@ -1,0 +1,6 @@
+.env
+__pycache__/
+.pytest_cache/
+
+# Local development plan — kept out of the public repo
+PLAN.md
