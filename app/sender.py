@@ -15,7 +15,7 @@ _opener = urllib.request.build_opener(_NoRedirect)
 
 
 def send(url: str, secret: str, event_id: int, body: bytes, timeout: float = SEND_TIMEOUT):
-    """Return (ok, http_status, error). timeout is per socket op, not a hard total."""
+    """Return (ok, http_status, error, duration_ms). timeout is per socket op, not a hard total."""
     ts = int(time.time())
     request = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
@@ -23,10 +23,15 @@ def send(url: str, secret: str, event_id: int, body: bytes, timeout: float = SEN
         "X-HookRelay-Timestamp": str(ts),
         "X-HookRelay-Signature": sign(secret, ts, body),
     })
+    start = time.perf_counter()
     try:
         with _opener.open(request, timeout=timeout) as response:
-            return True, response.status, None
+            return True, response.status, None, _elapsed_ms(start)
     except urllib.error.HTTPError as exc:
-        return False, exc.code, f"HTTP {exc.code}"
+        return False, exc.code, f"HTTP {exc.code}", _elapsed_ms(start)
     except Exception as exc:  # network error, timeout, malformed response
-        return False, None, str(exc)[:500]
+        return False, None, str(exc)[:500], _elapsed_ms(start)
+
+
+def _elapsed_ms(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)

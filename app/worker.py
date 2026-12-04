@@ -2,7 +2,7 @@ import logging
 import time
 
 from app import db, queries
-from app.core import backoff_seconds, next_status
+from app.core import backoff_seconds, classify, next_status
 from app.sender import send
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -13,14 +13,20 @@ def process_one(conn) -> bool:
     job = conn.execute(queries.CLAIM).fetchone()
     if not job:
         return False
-    ok, code, error = send(job["url"], job["secret"], job["id"],
-                           job["payload"].encode())
-    status = next_status(ok, job["attempts"], job["max_attempts"])
+    ok, code, error, duration_ms = send(job["url"], job["secret"], job["id"],
+                                        job["payload"].encode())
+    kind = classify(ok, code)
+    status = next_status(ok, code, job["attempts"], job["max_attempts"])
     delay = backoff_seconds(job["attempts"]) if status == "pending" else 0
-    conn.execute(queries.FINISH,
-                 (status, code, error, delay, job["id"], job["attempts"]))
-    log.info("event=%s attempt=%s result=%s http=%s",
-             job["id"], job["attempts"], status, code)
+    attempt_error = None if ok else f"{kind}: {error}"
+    # One transaction so the event's new state and its history row commit together.
+    with conn.transaction():
+        conn.execute(queries.FINISH,
+                     (status, code, error, delay, job["id"], job["attempts"]))
+        conn.execute(queries.INSERT_ATTEMPT,
+                     (job["id"], job["attempts"], code, attempt_error, duration_ms))
+    log.info("event=%s attempt=%s result=%s http=%s duration_ms=%s",
+             job["id"], job["attempts"], status, code, duration_ms)
     return True
 
 

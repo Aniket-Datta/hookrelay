@@ -38,7 +38,29 @@ def backoff_seconds(attempt: int, rand=random.random) -> float:
     return rand() * ceiling
 
 
-def next_status(ok: bool, attempts: int, max_attempts: int) -> str:
+# 408 (Request Timeout) and 429 (Too Many Requests) are the receiver asking us to
+# try again, so they stay retryable. Every other 4xx is a request the receiver will
+# reject the same way forever (bad URL, auth, gone), so retrying only wastes budget.
+RETRYABLE_4XX = {408, 429}
+
+
+def classify(ok: bool, status_code) -> str:
+    """Classify an attempt: 'delivered', 'permanent', or 'transient'.
+
+    Connection errors and timeouts arrive with status_code=None and are treated
+    as transient (the endpoint may recover). 5xx is always transient.
+    """
     if ok:
         return "delivered"
+    if status_code is not None and 400 <= status_code < 500 and status_code not in RETRYABLE_4XX:
+        return "permanent"
+    return "transient"
+
+
+def next_status(ok: bool, status_code, attempts: int, max_attempts: int) -> str:
+    kind = classify(ok, status_code)
+    if kind == "delivered":
+        return "delivered"
+    if kind == "permanent":
+        return "dead"  # skip the remaining retry budget: it will never succeed
     return "dead" if attempts >= max_attempts else "pending"

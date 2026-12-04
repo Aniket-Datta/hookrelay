@@ -23,3 +23,17 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS events_due ON events (next_attempt_at)
     WHERE status IN ('pending', 'delivering');
+
+-- Append-only: replay adds rows, never rewrites them, so history survives.
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+    id          BIGSERIAL PRIMARY KEY,
+    event_id    BIGINT NOT NULL REFERENCES events(id),
+    attempt_no  INT NOT NULL,
+    status_code INT,
+    error       TEXT,
+    duration_ms INT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS delivery_attempts_event
+    ON delivery_attempts (event_id, id);
