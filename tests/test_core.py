@@ -1,4 +1,11 @@
-from app.core import backoff_seconds, next_status, sign, verify
+from app.core import (
+    LEASE_SECONDS,
+    SEND_TIMEOUT,
+    backoff_seconds,
+    next_status,
+    sign,
+    verify,
+)
 
 
 def test_signature_roundtrip():
@@ -25,3 +32,7 @@ def test_status_transitions():
     assert next_status(True, 1, 6) == "delivered"
     assert next_status(False, 1, 6) == "pending"
     assert next_status(False, 6, 6) == "dead"
+
+
+def test_send_timeout_is_within_lease():
+    assert SEND_TIMEOUT < LEASE_SECONDS

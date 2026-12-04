@@ -1,0 +1,167 @@
+"""Queue-mechanics tests: lease exclusivity, reclaim, fence token, attempt cap.
+
+These exercise the real SQL (app/queries.py) against a real PostgreSQL, which is
+where the at-least-once / no-double-deliver guarantees actually live.
+"""
+from app import queries, worker
+
+
+def _seed(conn, n_events=1):
+    """Insert one endpoint and ``n_events`` due events. Returns (endpoint_id, [event_ids])."""
+    endpoint_id = conn.execute(
+        queries.INSERT_ENDPOINT, ("https://example.com/hook", "secret")
+    ).fetchone()["id"]
+    ids = []
+    for i in range(n_events):
+        row = conn.execute(queries.INSERT_EVENT, (endpoint_id, f"k{i}", "{}")).fetchone()
+        ids.append(row["id"])
+    return endpoint_id, ids
+
+
+def test_skip_locked_claims_are_disjoint(conn, connect):
+    # Two due rows, two workers claiming concurrently -> each gets a different row.
+    _seed(conn, n_events=2)
+    a = connect(autocommit=False)
+    b = connect(autocommit=False)
+
+    job_a = a.execute(queries.CLAIM).fetchone()  # locks its row until commit
+    job_b = b.execute(queries.CLAIM).fetchone()  # SKIP LOCKED -> must pick the other
+
+    assert job_a is not None and job_b is not None
+    assert job_a["id"] != job_b["id"]
+    a.commit()
+    b.commit()
+
+
+def test_skip_locked_never_double_claims_one_row(conn, connect):
+    # One due row: the second concurrent claim must come back empty, never the same row.
+    _seed(conn, n_events=1)
+    a = connect(autocommit=False)
+    b = connect(autocommit=False)
+
+    job_a = a.execute(queries.CLAIM).fetchone()
+    job_b = b.execute(queries.CLAIM).fetchone()
+
+    assert job_a is not None
+    assert job_b is None
+    a.commit()
+    b.commit()
+
+
+def test_claim_increments_attempts_before_delivery(conn):
+    # The attempt is counted at claim time, not on success -> a crash still "spends" it.
+    _endpoint, (event_id,) = _seed(conn, 1)
+    conn.execute(queries.CLAIM)
+    row = conn.execute(
+        "SELECT attempts, status FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["attempts"] == 1
+    assert row["status"] == "delivering"
+
+
+def test_lease_reclaim_and_stale_finish_is_noop(conn):
+    _endpoint, (event_id,) = _seed(conn, 1)
+
+    first = conn.execute(queries.CLAIM).fetchone()
+    assert first["id"] == event_id and first["attempts"] == 1
+
+    # Fresh claim: still leased for 30s, so nothing is due.
+    assert conn.execute(queries.CLAIM).fetchone() is None
+
+    # Simulate a crashed worker: force the lease to expire.
+    conn.execute(
+        "UPDATE events SET next_attempt_at = now() - interval '1 second' WHERE id = %s",
+        (event_id,),
+    )
+    second = conn.execute(queries.CLAIM).fetchone()
+    assert second["id"] == event_id and second["attempts"] == 2
+
+    # A stale worker finishing with the OLD attempts value is a no-op (fence token).
+    stale = conn.execute(queries.FINISH, ("delivered", 200, None, 0, event_id, 1))
+    assert stale.rowcount == 0
+    row = conn.execute(
+        "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["status"] == "delivering" and row["attempts"] == 2
+
+    # The current holder (attempts = 2) finishes successfully.
+    current = conn.execute(queries.FINISH, ("delivered", 200, None, 0, event_id, 2))
+    assert current.rowcount == 1
+
+
+def test_failing_delivery_dead_letters_at_max_attempts(conn, monkeypatch):
+    # With delivery always failing, the event dead-letters after exactly
+    # max_attempts tries and is then no longer claimable.
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500"))
+    _endpoint, (event_id,) = _seed(conn, 1)
+    conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
+
+    deliveries = 0
+    row = None
+    for _ in range(10):
+        if not worker.process_one(conn):
+            break
+        deliveries += 1
+        row = conn.execute(
+            "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+        ).fetchone()
+        if row["status"] == "dead":
+            break
+        # Make the retry due immediately (bypass the backoff wait).
+        conn.execute(
+            "UPDATE events SET next_attempt_at = now() WHERE id = %s AND status = 'pending'",
+            (event_id,),
+        )
+
+    assert row["status"] == "dead"
+    assert row["attempts"] == 3
+    assert deliveries == 3
+
+
+def test_crash_loop_never_exceeds_max_attempts(conn):
+    # Simulate a worker that claims then crashes before FINISH, repeatedly: each
+    # loop rewinds next_attempt_at to fake an expired lease. attempts must stop at
+    # max_attempts, leaving an orphaned 'delivering' row for the reaper to clean up.
+    _endpoint, (event_id,) = _seed(conn, 1)
+    conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
+
+    claims = 0
+    for _ in range(10):
+        if conn.execute(queries.CLAIM).fetchone() is None:
+            break
+        claims += 1
+        conn.execute(
+            "UPDATE events SET next_attempt_at = now() - interval '1 second' WHERE id = %s",
+            (event_id,),
+        )
+
+    row = conn.execute(
+        "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert claims == 3 and row["attempts"] == 3
+    assert row["status"] == "delivering"
+
+    assert worker.reap_expired(conn) == 1
+    row = conn.execute(
+        "SELECT status, attempts, last_error FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["status"] == "dead" and row["attempts"] == 3
+    assert row["last_error"] == "lease expired after max attempts"
+
+
+def test_replay_requeues_a_dead_event(conn):
+    _endpoint, (event_id,) = _seed(conn, 1)
+    conn.execute(
+        "UPDATE events SET status = 'dead', attempts = 6 WHERE id = %s", (event_id,)
+    )
+
+    assert conn.execute(queries.REPLAY, (event_id,)).fetchone()["id"] == event_id
+    row = conn.execute(
+        "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["status"] == "pending" and row["attempts"] == 0
+
+
+def test_replay_ignores_events_that_are_not_dead(conn):
+    _endpoint, (event_id,) = _seed(conn, 1)
+    assert conn.execute(queries.REPLAY, (event_id,)).fetchone() is None
