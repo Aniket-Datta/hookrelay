@@ -3,7 +3,7 @@ import time
 import urllib.error
 import urllib.request
 
-from app.core import sign
+from app.core import SEND_TIMEOUT, sign
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -14,8 +14,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def send(url: str, secret: str, event_id: int, body: bytes, timeout: float = 10):
-    """Return (ok, http_status, error)."""
+def send(url: str, secret: str, event_id: int, body: bytes, timeout: float = SEND_TIMEOUT):
+    """Return (ok, http_status, error). timeout is per socket op, not a hard total."""
     ts = int(time.time())
     request = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",

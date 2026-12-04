@@ -24,11 +24,23 @@ def process_one(conn) -> bool:
     return True
 
 
+def reap_expired(conn) -> int:
+    reaped = conn.execute(queries.REAP).fetchall()
+    for row in reaped:
+        log.info("event=%s reaped=dead reason=lease-expired-at-max", row["id"])
+    return len(reaped)
+
+
 def main():
+    last_reap = 0.0
     while True:
         try:
             with db.connect() as conn:
                 while True:
+                    now = time.monotonic()
+                    if now - last_reap >= 1.0:
+                        reap_expired(conn)
+                        last_reap = now
                     if not process_one(conn):
                         time.sleep(1)
         except Exception:

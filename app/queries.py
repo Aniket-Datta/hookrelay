@@ -1,4 +1,5 @@
 """All SQL in one place."""
+from app.core import LEASE_SECONDS
 
 INSERT_ENDPOINT = "INSERT INTO endpoints (url, secret) VALUES (%s, %s) RETURNING id"
 
@@ -16,14 +17,17 @@ SELECT id, status, attempts, last_status, last_error FROM events WHERE id = %s
 
 # SKIP LOCKED lets many workers claim different rows. For a 'delivering' row,
 # next_attempt_at is the lease expiry, so work from a crashed worker is retried.
-CLAIM = """
+# The attempts < max_attempts guard hard-caps retries: a row that has used its
+# whole budget is never re-claimed (REAP dead-letters it once the lease expires).
+CLAIM = f"""
 UPDATE events e
 SET status = 'delivering', attempts = e.attempts + 1,
-    next_attempt_at = now() + interval '30 seconds'
+    next_attempt_at = now() + make_interval(secs => {LEASE_SECONDS})
 FROM endpoints p
 WHERE p.id = e.endpoint_id AND e.id = (
     SELECT id FROM events
     WHERE status IN ('pending', 'delivering') AND next_attempt_at <= now()
+          AND attempts < max_attempts
     ORDER BY next_attempt_at
     FOR UPDATE SKIP LOCKED
     LIMIT 1
@@ -42,5 +46,15 @@ WHERE id = %s AND attempts = %s AND status = 'delivering'
 REPLAY = """
 UPDATE events SET status = 'pending', attempts = 0, next_attempt_at = now()
 WHERE id = %s AND status = 'dead'
+RETURNING id
+"""
+
+# Dead-letter leases abandoned by a crashed worker that already spent their
+# attempt budget; CLAIM will not pick these up again, so without this they would
+# stay 'delivering' forever.
+REAP = """
+UPDATE events
+SET status = 'dead', last_error = COALESCE(last_error, 'lease expired after max attempts')
+WHERE status = 'delivering' AND attempts >= max_attempts AND next_attempt_at <= now()
 RETURNING id
 """

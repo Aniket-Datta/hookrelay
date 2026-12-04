@@ -6,6 +6,12 @@ import random
 BASE_DELAY = 2
 MAX_DELAY = 300
 
+# Keep SEND_TIMEOUT < LEASE_SECONDS: an attempt still in flight when the lease
+# expires can be reclaimed and double-delivered. (urllib's timeout is per socket
+# op, not a hard total, so leave a margin.)
+LEASE_SECONDS = 30
+SEND_TIMEOUT = 10
+
 
 def sign(secret: str, timestamp: int, body: bytes) -> str:
     message = f"{timestamp}.".encode() + body
