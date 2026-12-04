@@ -58,3 +58,33 @@ SET status = 'dead', last_error = COALESCE(last_error, 'lease expired after max 
 WHERE status = 'delivering' AND attempts >= max_attempts AND next_attempt_at <= now()
 RETURNING id
 """
+
+INSERT_ATTEMPT = """
+INSERT INTO delivery_attempts (event_id, attempt_no, status_code, error, duration_ms)
+VALUES (%s, %s, %s, %s, %s)
+"""
+
+LIST_ATTEMPTS = """
+SELECT id, attempt_no, status_code, error, duration_ms, created_at
+FROM delivery_attempts
+WHERE event_id = %(event_id)s AND id > %(after_id)s
+ORDER BY id
+LIMIT %(limit)s
+"""
+
+# NULL filters fall through, so one query serves all status/endpoint combinations.
+LIST_EVENTS = """
+SELECT id, endpoint_id, status, attempts, last_status, last_error, created_at
+FROM events
+WHERE (%(status)s::text IS NULL OR status = %(status)s::text)
+  AND (%(endpoint_id)s::bigint IS NULL OR endpoint_id = %(endpoint_id)s::bigint)
+  AND id > %(after_id)s
+ORDER BY id
+LIMIT %(limit)s
+"""
+
+REPLAY_DEAD = """
+UPDATE events SET status = 'pending', attempts = 0, next_attempt_at = now()
+WHERE endpoint_id = %s AND status = 'dead'
+RETURNING id
+"""
