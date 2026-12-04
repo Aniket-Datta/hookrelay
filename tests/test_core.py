@@ -2,6 +2,7 @@ from app.core import (
     LEASE_SECONDS,
     SEND_TIMEOUT,
     backoff_seconds,
+    classify,
     next_status,
     sign,
     verify,
@@ -29,9 +30,25 @@ def test_backoff_grows_and_is_capped():
 
 
 def test_status_transitions():
-    assert next_status(True, 1, 6) == "delivered"
-    assert next_status(False, 1, 6) == "pending"
-    assert next_status(False, 6, 6) == "dead"
+    assert next_status(True, 200, 1, 6) == "delivered"
+    assert next_status(False, 500, 1, 6) == "pending"
+    assert next_status(False, 500, 6, 6) == "dead"
+
+
+def test_permanent_4xx_dead_letters_immediately():
+    assert next_status(False, 404, 1, 6) == "dead"
+    assert next_status(False, 400, 1, 6) == "dead"
+
+
+def test_classify_transient_vs_permanent():
+    assert classify(True, 200) == "delivered"
+    assert classify(False, None) == "transient"
+    assert classify(False, 500) == "transient"
+    assert classify(False, 408) == "transient"
+    assert classify(False, 429) == "transient"
+    assert classify(False, 400) == "permanent"
+    assert classify(False, 404) == "permanent"
+    assert classify(False, 410) == "permanent"
 
 
 def test_send_timeout_is_within_lease():

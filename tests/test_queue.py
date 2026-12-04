@@ -92,7 +92,7 @@ def test_lease_reclaim_and_stale_finish_is_noop(conn):
 def test_failing_delivery_dead_letters_at_max_attempts(conn, monkeypatch):
     # With delivery always failing, the event dead-letters after exactly
     # max_attempts tries and is then no longer claimable.
-    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500"))
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 5))
     _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
 
@@ -165,3 +165,55 @@ def test_replay_requeues_a_dead_event(conn):
 def test_replay_ignores_events_that_are_not_dead(conn):
     _endpoint, (event_id,) = _seed(conn, 1)
     assert conn.execute(queries.REPLAY, (event_id,)).fetchone() is None
+
+
+def _attempts(conn, event_id):
+    return conn.execute(
+        "SELECT attempt_no, status_code, error, duration_ms FROM delivery_attempts "
+        "WHERE event_id = %s ORDER BY id",
+        (event_id,),
+    ).fetchall()
+
+
+def test_attempt_history_is_recorded_per_attempt(conn, monkeypatch):
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 7))
+    _endpoint, (event_id,) = _seed(conn, 1)
+    conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
+
+    for _ in range(3):
+        worker.process_one(conn)
+        conn.execute(
+            "UPDATE events SET next_attempt_at = now() WHERE id = %s AND status = 'pending'",
+            (event_id,),
+        )
+
+    rows = _attempts(conn, event_id)
+    assert [r["attempt_no"] for r in rows] == [1, 2, 3]
+    assert all(r["status_code"] == 500 for r in rows)
+    assert all(r["error"] == "transient: HTTP 500" for r in rows)
+    assert all(r["duration_ms"] == 7 for r in rows)
+
+
+def test_permanent_failure_dead_letters_on_first_attempt(conn, monkeypatch):
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
+    _endpoint, (event_id,) = _seed(conn, 1)
+
+    worker.process_one(conn)
+
+    row = conn.execute(
+        "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["status"] == "dead" and row["attempts"] == 1
+    history = _attempts(conn, event_id)
+    assert len(history) == 1 and history[0]["error"] == "permanent: HTTP 404"
+
+
+def test_replay_keeps_attempt_history(conn, monkeypatch):
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
+    _endpoint, (event_id,) = _seed(conn, 1)
+    worker.process_one(conn)
+    assert len(_attempts(conn, event_id)) == 1
+
+    conn.execute(queries.REPLAY, (event_id,))
+
+    assert len(_attempts(conn, event_id)) == 1
