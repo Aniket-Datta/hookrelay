@@ -1,14 +1,24 @@
 import logging
+import os
 import random
+import signal
 import time
 from datetime import datetime, timezone
 
-from app import breaker, crypto, db, queries, ratelimit
+from app import breaker, crypto, db, logging_config, metrics, queries, ratelimit
 from app.core import backoff_seconds, classify, next_status
 from app.sender import send
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+logging_config.configure()
 log = logging.getLogger("worker")
+
+_stop = False
+
+
+def _request_stop(signum, _frame):
+    global _stop
+    _stop = True
+    log.info("shutdown signal received", extra={"signal": signum})
 
 
 def _signing_secrets(job) -> list:
@@ -22,8 +32,10 @@ def _signing_secrets(job) -> list:
 def _postpone(conn, job, delay_seconds, reason):
     delay = max(1.0, float(delay_seconds))
     conn.execute(queries.POSTPONE, (delay, job["id"], job["attempts"]))
-    log.info("event=%s endpoint=%s postponed=%s retry_in_s=%s",
-             job["id"], job["endpoint_id"], reason, delay)
+    metrics.POSTPONES.labels(reason=reason).inc()
+    log.info("event postponed", extra={"event_id": job["id"],
+             "endpoint_id": job["endpoint_id"], "reason": reason,
+             "retry_in_s": delay})
 
 
 def process_one(conn) -> bool:
@@ -53,39 +65,60 @@ def process_one(conn) -> bool:
                      (status, code, error, delay, job["id"], job["attempts"]))
         conn.execute(queries.INSERT_ATTEMPT,
                      (job["id"], job["attempts"], code, attempt_error, duration_ms))
+    metrics.ATTEMPTS.labels(outcome=kind).inc()
+    metrics.DELIVERY_DURATION_MS.observe(duration_ms)
     # Only transient outcomes move the breaker; a permanent 4xx dead-letters its
     # own event via classify() and must not trip the circuit for the endpoint.
     if kind == "delivered":
         breaker.record_success(endpoint_id)
     elif kind == "transient":
         breaker.record_failure(endpoint_id)
-    log.info("event=%s attempt=%s result=%s http=%s duration_ms=%s",
-             job["id"], job["attempts"], status, code, duration_ms)
+    log.info("delivery attempt", extra={"event_id": job["id"],
+             "endpoint_id": endpoint_id, "attempt_no": job["attempts"],
+             "status": status, "http": code, "duration_ms": duration_ms})
     return True
 
 
 def reap_expired(conn) -> int:
     reaped = conn.execute(queries.REAP).fetchall()
     for row in reaped:
-        log.info("event=%s reaped=dead reason=lease-expired-at-max", row["id"])
+        log.info("lease reaped", extra={"event_id": row["id"], "status": "dead",
+                 "reason": "lease-expired-at-max"})
     return len(reaped)
 
 
+def _idle_sleep():
+    # Short slices so a shutdown signal is honoured within ~0.1s even while idle.
+    for _ in range(10):
+        if _stop:
+            return
+        time.sleep(0.1)
+
+
 def main():
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+    metrics.start_worker_server(int(os.environ.get("WORKER_METRICS_PORT", "9001")))
+    pool = db.get_pool()
     last_reap = 0.0
-    while True:
+    log.info("worker started")
+    while not _stop:
         try:
-            with db.connect() as conn:
-                while True:
+            with pool.connection() as conn:
+                while not _stop:
                     now = time.monotonic()
                     if now - last_reap >= 1.0:
                         reap_expired(conn)
                         last_reap = now
                     if not process_one(conn):
-                        time.sleep(1)
+                        _idle_sleep()
         except Exception:
+            if _stop:
+                break
             log.exception("worker error, reconnecting")
             time.sleep(3)
+    db.close_pool()
+    log.info("worker stopped")
 
 
 if __name__ == "__main__":
