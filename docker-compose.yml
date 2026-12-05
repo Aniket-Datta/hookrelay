@@ -25,6 +25,15 @@ services:
       interval: 3s
       retries: 20
 
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: *db-url
+    depends_on:
+      db: {condition: service_healthy}
+
   api:
     <<: *app
     environment:
@@ -37,6 +46,7 @@ services:
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
       interval: 5s
@@ -45,6 +55,7 @@ services:
   worker:
     <<: *app
     command: ["python", "-m", "app.worker"]
+    stop_grace_period: 15s
     environment:
       DATABASE_URL: *db-url
       REDIS_URL: *redis-url
@@ -54,15 +65,39 @@ services:
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-100}
       CB_FAIL_THRESHOLD: ${CB_FAIL_THRESHOLD:-5}
       CB_COOLDOWN_SECONDS: ${CB_COOLDOWN_SECONDS:-30}
+      WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9001}
+      DB_POOL_MAX: ${DB_POOL_MAX:-2}
     depends_on:
       api: {condition: service_healthy}
       redis: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
   receiver:
     <<: *app
     command: ["python", "receiver/receiver.py"]
     environment:
       FAIL_RATE: "0.5"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [observability]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [api, worker]
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    profiles: [observability]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
 
 volumes:
   pgdata:
