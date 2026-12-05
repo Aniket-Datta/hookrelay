@@ -3,6 +3,7 @@ x-app: &app
   restart: unless-stopped
 
 x-db-url: &db-url postgresql://hook:${POSTGRES_PASSWORD:?set it in .env}@db:5432/hook
+x-redis-url: &redis-url ${REDIS_URL:-redis://redis:6379/0}
 
 services:
   db:
@@ -17,16 +18,25 @@ services:
       interval: 3s
       retries: 20
 
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
   api:
     <<: *app
     environment:
       DATABASE_URL: *db-url
+      REDIS_URL: *redis-url
       ADMIN_API_KEY: ${ADMIN_API_KEY:?set it in .env}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set it in .env}
       MAX_PAYLOAD_BYTES: ${MAX_PAYLOAD_BYTES:-1048576}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       db: {condition: service_healthy}
+      redis: {condition: service_healthy}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
       interval: 5s
@@ -37,10 +47,16 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       DATABASE_URL: *db-url
+      REDIS_URL: *redis-url
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set it in .env}
       ALLOW_PRIVATE_TARGETS: "true"
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-50}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-100}
+      CB_FAIL_THRESHOLD: ${CB_FAIL_THRESHOLD:-5}
+      CB_COOLDOWN_SECONDS: ${CB_COOLDOWN_SECONDS:-30}
     depends_on:
       api: {condition: service_healthy}
+      redis: {condition: service_healthy}
 
   receiver:
     <<: *app
