@@ -52,7 +52,19 @@ docker compose up -d --scale worker=3
 - **Payload limit:** requests over `MAX_PAYLOAD_BYTES` (default 1 MiB) are rejected with 413.
 - **Rate limiting:** a per-endpoint token bucket in Redis (`RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, default 50/100) caps delivery rate. A rate-limited event is rescheduled without consuming a retry attempt.
 - **Circuit breaker:** after `CB_FAIL_THRESHOLD` consecutive transient failures (default 5) an endpoint's circuit opens for `CB_COOLDOWN_SECONDS` (default 30); its events are postponed in milliseconds instead of burning a 10s timeout each, so a broken endpoint cannot starve healthy ones. One half-open probe is admitted after cooldown; success closes the circuit, failure re-opens it. Permanent 4xx does not trip it. If Redis is down the limiter and breaker fail open (deliver, warn).
+- **Structured logs:** every log line is a single JSON object (`ts`, `level`, `logger`, `msg` plus context such as `event_id`, `endpoint_id`, `status`, `duration_ms`, `reason`) for easy ingestion.
+- **Metrics:** the API exposes scrape-time gauges at `GET /metrics` (queue depth by status, oldest pending age, open circuits); the worker exposes counters and a delivery-duration histogram on `:9001` (`WORKER_METRICS_PORT`). Success rate, attempts/sec and p50/p95 latency are derived in Grafana.
+- **Schema migrations:** the schema is owned by Alembic migrations run by a one-shot `migrate` service; the API no longer mutates the schema at startup.
+- **Connection pooling:** the API and worker use `psycopg_pool` (`DB_POOL_MIN`/`DB_POOL_MAX`), which also gives automatic reconnection.
+- **Graceful shutdown:** the worker traps `SIGTERM`/`SIGINT`, finishes the in-flight attempt, and exits cleanly within its 15s stop grace (a fence-guarded `FINISH` plus the 30s lease make this safe).
+
+## Observability
+The Prometheus + Grafana stack lives behind a compose profile so the default stack stays lean:
+```bash
+docker compose --profile observability up -d
+```
+- Grafana: http://localhost:3000 (anonymous admin) — provisioned "HookRelay" dashboard shows a receiver outage (queue depth climbs, circuit opens) and recovery (delivered climbs).
+- Prometheus: http://localhost:9090 — scrapes the API and worker.
 
 ## Known limits / next steps
 - Load test: throughput, p95 delivery delay, worker-kill recovery
-- Connection pooling, schema migrations, structured logs + metrics
