@@ -125,3 +125,10 @@ FROM endpoints p
 WHERE p.id = e.endpoint_id AND e.endpoint_id = %s AND p.customer_id = %s AND e.status = 'dead'
 RETURNING e.id
 """
+
+COUNT_EVENTS_BY_STATUS = "SELECT status, count(*) AS n FROM events GROUP BY status"
+
+OLDEST_PENDING_AGE = """
+SELECT EXTRACT(EPOCH FROM now() - min(created_at)) AS age
+FROM events WHERE status IN ('pending', 'delivering')
+"""
