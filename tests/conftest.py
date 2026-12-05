@@ -114,3 +114,23 @@ def auth(client):
 def auth2(client):
     """A second customer's auth header, for cross-customer isolation tests."""
     return {"X-API-Key": mint_customer(client, name="globex")}
+
+
+@pytest.fixture
+def rds(monkeypatch):
+    """Isolated Redis for limiter/breaker tests: a throwaway logical DB, flushed.
+
+    Reuses the compose ``redis`` service but on DB 15 so limiter/breaker state can
+    never collide with the app (DB 0) or leak between tests.
+    """
+    base = os.environ.get("REDIS_URL", "redis://redis:6379/0").rsplit("/", 1)[0]
+    monkeypatch.setenv("REDIS_URL", f"{base}/15")
+
+    from app import redis_client
+
+    redis_client._client = None
+    r = redis_client.get_client()
+    r.flushdb()
+    yield r
+    r.flushdb()
+    redis_client._client = None
