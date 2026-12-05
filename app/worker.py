@@ -1,8 +1,9 @@
 import logging
+import random
 import time
 from datetime import datetime, timezone
 
-from app import crypto, db, queries
+from app import breaker, crypto, db, queries, ratelimit
 from app.core import backoff_seconds, classify, next_status
 from app.sender import send
 
@@ -18,10 +19,28 @@ def _signing_secrets(job) -> list:
     return secrets
 
 
+def _postpone(conn, job, delay_seconds, reason):
+    delay = max(1.0, float(delay_seconds))
+    conn.execute(queries.POSTPONE, (delay, job["id"], job["attempts"]))
+    log.info("event=%s endpoint=%s postponed=%s retry_in_s=%s",
+             job["id"], job["endpoint_id"], reason, delay)
+
+
 def process_one(conn) -> bool:
     job = conn.execute(queries.CLAIM).fetchone()
     if not job:
         return False
+    endpoint_id = job["endpoint_id"]
+    # Gate before spending a network attempt: an open circuit or an empty token
+    # bucket reschedules the event without counting it as a delivery attempt.
+    cb_ok, cb_retry = breaker.allow(endpoint_id)
+    if not cb_ok:
+        _postpone(conn, job, cb_retry, "circuit-open")
+        return True
+    rl_ok, rl_retry = ratelimit.allow(endpoint_id)
+    if not rl_ok:
+        _postpone(conn, job, max(rl_retry, random.uniform(0.5, 2.0)), "rate-limited")
+        return True
     ok, code, error, duration_ms = send(job["url"], _signing_secrets(job), job["id"],
                                         job["payload"].encode())
     kind = classify(ok, code)
@@ -34,6 +53,12 @@ def process_one(conn) -> bool:
                      (status, code, error, delay, job["id"], job["attempts"]))
         conn.execute(queries.INSERT_ATTEMPT,
                      (job["id"], job["attempts"], code, attempt_error, duration_ms))
+    # Only transient outcomes move the breaker; a permanent 4xx dead-letters its
+    # own event via classify() and must not trip the circuit for the endpoint.
+    if kind == "delivered":
+        breaker.record_success(endpoint_id)
+    elif kind == "transient":
+        breaker.record_failure(endpoint_id)
     log.info("event=%s attempt=%s result=%s http=%s duration_ms=%s",
              job["id"], job["attempts"], status, code, duration_ms)
     return True
