@@ -2,8 +2,9 @@
 
 The suite talks to the same Postgres the app uses (the compose ``db`` service),
 but on a throwaway ``hook_test`` database so tests never touch real data. The
-database is created once per session from ``app/schema.sql`` and dropped at the
-end; each test gets a connection with the tables truncated for isolation.
+database is created once per session and its schema is built by running the
+Alembic migrations (the same path production uses), then dropped at the end;
+each test gets a connection with the tables truncated for isolation.
 """
 import importlib
 import os
@@ -20,7 +21,7 @@ os.environ.setdefault("ENCRYPTION_KEY", "GLiKiVGfadZxy8X4g9WIkprcVhgy-KqHnCnSqBk
 
 from app import db
 
-SCHEMA = (Path(db.__file__).parent / "schema.sql").read_text()
+REPO_ROOT = Path(db.__file__).resolve().parent.parent
 TEST_DB = "hook_test"
 ADMIN_KEY = "admin-test-key"
 
@@ -32,17 +33,36 @@ def _dsn(dbname: str) -> str:
     return make_conninfo(**params)
 
 
+def _sqlalchemy_url(dbname: str) -> str:
+    """A SQLAlchemy/psycopg3 URL for ``dbname``, from the app's DATABASE_URL."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(os.environ["DATABASE_URL"])
+    url = urlunsplit(parts._replace(path=f"/{dbname}"))
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+def _run_migrations(dbname: str) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", _sqlalchemy_url(dbname))
+    command.upgrade(cfg, "head")
+
+
 @pytest.fixture(scope="session")
 def test_dsn():
-    """Create ``hook_test`` from the schema, yield its DSN, drop it after."""
+    """Create ``hook_test``, build its schema via migrations, drop it after."""
     admin = _dsn("postgres")  # maintenance db: can't create/drop the one you're on
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
         conn.execute(f"CREATE DATABASE {TEST_DB}")
-    dsn = _dsn(TEST_DB)
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute(SCHEMA)
-    yield dsn
+    _run_migrations(TEST_DB)
+    yield _dsn(TEST_DB)
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {TEST_DB} WITH (FORCE)")
 
@@ -86,13 +106,16 @@ def client(test_dsn, monkeypatch):
     monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)
     _truncate(test_dsn)
 
+    db.close_pool()  # the process-global pool is keyed on DATABASE_URL; rebuild it
+
     import app.api as api
 
     importlib.reload(api)
     from fastapi.testclient import TestClient
 
-    with TestClient(api.app) as tc:  # lifespan re-applies the (idempotent) schema
+    with TestClient(api.app) as tc:  # lifespan opens the pool against the test DB
         yield tc
+    db.close_pool()
 
 
 def mint_customer(client, name="acme"):
