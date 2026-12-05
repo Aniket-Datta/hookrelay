@@ -55,8 +55,18 @@ WHERE p.id = e.endpoint_id AND e.id = (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING e.id, e.payload, e.attempts, e.max_attempts, p.url,
+RETURNING e.id, e.endpoint_id, e.payload, e.attempts, e.max_attempts, p.url,
           p.secret_current, p.secret_previous, p.secret_expires_at
+"""
+
+# Undo the claim's speculative attempt increment: a rate-limit/open-circuit
+# postpone is not a delivery attempt. Fence on attempts so a stale worker that
+# lost its lease cannot rewind a newer claim.
+POSTPONE = """
+UPDATE events
+SET status = 'pending', attempts = attempts - 1,
+    next_attempt_at = now() + make_interval(secs => %s)
+WHERE id = %s AND attempts = %s AND status = 'delivering'
 """
 
 # Matching on attempts stops a slow worker from overwriting a newer claim.
