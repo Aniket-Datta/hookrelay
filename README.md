@@ -50,8 +50,9 @@ docker compose up -d --scale worker=3
 - **SSRF guard:** deliveries resolve the target hostname, reject private/loopback/link-local/metadata addresses, and pin the socket to the validated IP (defeats DNS rebinding). Set `ALLOW_PRIVATE_TARGETS=true` in dev so the in-cluster receiver is reachable.
 - **Secrets at rest:** endpoint signing secrets are encrypted with Fernet (`ENCRYPTION_KEY`); `MultiFernet` supports key rotation.
 - **Payload limit:** requests over `MAX_PAYLOAD_BYTES` (default 1 MiB) are rejected with 413.
+- **Rate limiting:** a per-endpoint token bucket in Redis (`RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, default 50/100) caps delivery rate. A rate-limited event is rescheduled without consuming a retry attempt.
+- **Circuit breaker:** after `CB_FAIL_THRESHOLD` consecutive transient failures (default 5) an endpoint's circuit opens for `CB_COOLDOWN_SECONDS` (default 30); its events are postponed in milliseconds instead of burning a 10s timeout each, so a broken endpoint cannot starve healthy ones. One half-open probe is admitted after cooldown; success closes the circuit, failure re-opens it. Permanent 4xx does not trip it. If Redis is down the limiter and breaker fail open (deliver, warn).
 
 ## Known limits / next steps
-- Per-endpoint rate limits and circuit breaking using Redis
 - Load test: throughput, p95 delivery delay, worker-kill recovery
 - Connection pooling, schema migrations, structured logs + metrics
