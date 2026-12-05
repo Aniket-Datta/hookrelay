@@ -1,6 +1,7 @@
-"""Pure logic: signing and retry timing. No I/O, so it is easy to test."""
+"""Pure logic: signing, retry timing, SSRF address checks. No I/O, easy to test."""
 import hashlib
 import hmac
+import ipaddress
 import random
 
 BASE_DELAY = 2
@@ -11,6 +12,10 @@ MAX_DELAY = 300
 # op, not a hard total, so leave a margin.)
 LEASE_SECONDS = 30
 SEND_TIMEOUT = 10
+
+# After a secret rotation the previous secret keeps signing (alongside the new
+# one) for this long, giving the receiver a window to switch over with no gap.
+ROTATION_GRACE_SECONDS = 24 * 60 * 60
 
 
 def sign(secret: str, timestamp: int, body: bytes) -> str:
@@ -64,3 +69,18 @@ def next_status(ok: bool, status_code, attempts: int, max_attempts: int) -> str:
     if kind == "permanent":
         return "dead"  # skip the remaining retry budget: it will never succeed
     return "dead" if attempts >= max_attempts else "pending"
+
+
+def is_blocked_ip(ip_str: str) -> bool:
+    """True if an IP must never be a webhook target (SSRF guard).
+
+    Blocks loopback, private (RFC 1918 + ULA), link-local (incl. the
+    169.254.169.254 cloud metadata address), reserved, multicast, and the
+    unspecified address. An unparseable value is blocked too, fail-closed.
+    """
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
