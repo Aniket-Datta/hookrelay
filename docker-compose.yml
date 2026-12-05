@@ -21,7 +21,9 @@ services:
     <<: *app
     environment:
       DATABASE_URL: *db-url
-      API_KEY: ${API_KEY:?set it in .env}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?set it in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set it in .env}
+      MAX_PAYLOAD_BYTES: ${MAX_PAYLOAD_BYTES:-1048576}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       db: {condition: service_healthy}
@@ -35,6 +37,8 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       DATABASE_URL: *db-url
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set it in .env}
+      ALLOW_PRIVATE_TARGETS: "true"
     depends_on:
       api: {condition: service_healthy}
 

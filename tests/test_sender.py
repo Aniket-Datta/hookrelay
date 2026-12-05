@@ -7,6 +7,11 @@ from app.core import verify
 from app.sender import send
 
 
+@pytest.fixture(autouse=True)
+def allow_private(monkeypatch):
+    monkeypatch.setenv("ALLOW_PRIVATE_TARGETS", "true")
+
+
 @pytest.fixture
 def server():
     seen = {}
@@ -30,12 +35,14 @@ def server():
 
 def test_success_is_signed(server):
     url, seen = server
-    assert send(url + "/200", "s", 7, b"{}")[:2] == (True, 200)
+    assert send(url + "/200", ["s"], 7, b"{}")[:2] == (True, 200)
     ts = int(seen["headers"]["X-HookRelay-Timestamp"])
-    assert verify("s", ts, seen["body"], seen["headers"]["X-HookRelay-Signature"], now=ts)
+    # Header is space-joined "v1,<hex>" tokens (one per signing secret); take v1's.
+    sig = seen["headers"]["X-HookRelay-Signature"].split()[0].split(",", 1)[1]
+    assert verify("s", ts, seen["body"], sig, now=ts)
 
 
 @pytest.mark.parametrize("code", [302, 500])
 def test_redirects_and_errors_fail(server, code):
     url, _ = server
-    assert send(f"{url}/{code}", "s", 7, b"{}")[:2] == (False, code)
+    assert send(f"{url}/{code}", ["s"], 7, b"{}")[:2] == (False, code)

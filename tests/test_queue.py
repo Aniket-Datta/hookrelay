@@ -3,19 +3,27 @@
 These exercise the real SQL (app/queries.py) against a real PostgreSQL, which is
 where the at-least-once / no-double-deliver guarantees actually live.
 """
-from app import queries, worker
+from app import crypto, queries, worker
 
 
 def _seed(conn, n_events=1):
-    """Insert one endpoint and ``n_events`` due events. Returns (endpoint_id, [event_ids])."""
+    """Insert a customer, one endpoint, and ``n_events`` due events.
+
+    Returns (customer_id, endpoint_id, [event_ids]). The endpoint secret is stored
+    encrypted (as in production) because worker.process_one decrypts it before send.
+    """
+    customer_id = conn.execute(
+        queries.INSERT_CUSTOMER, ("acme", crypto.hash_key(crypto.mint_token()))
+    ).fetchone()["id"]
     endpoint_id = conn.execute(
-        queries.INSERT_ENDPOINT, ("https://example.com/hook", "secret")
+        queries.INSERT_ENDPOINT,
+        (customer_id, "https://example.com/hook", crypto.encrypt("secret")),
     ).fetchone()["id"]
     ids = []
     for i in range(n_events):
         row = conn.execute(queries.INSERT_EVENT, (endpoint_id, f"k{i}", "{}")).fetchone()
         ids.append(row["id"])
-    return endpoint_id, ids
+    return customer_id, endpoint_id, ids
 
 
 def test_skip_locked_claims_are_disjoint(conn, connect):
@@ -50,7 +58,7 @@ def test_skip_locked_never_double_claims_one_row(conn, connect):
 
 def test_claim_increments_attempts_before_delivery(conn):
     # The attempt is counted at claim time, not on success -> a crash still "spends" it.
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute(queries.CLAIM)
     row = conn.execute(
         "SELECT attempts, status FROM events WHERE id = %s", (event_id,)
@@ -60,7 +68,7 @@ def test_claim_increments_attempts_before_delivery(conn):
 
 
 def test_lease_reclaim_and_stale_finish_is_noop(conn):
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
 
     first = conn.execute(queries.CLAIM).fetchone()
     assert first["id"] == event_id and first["attempts"] == 1
@@ -93,7 +101,7 @@ def test_failing_delivery_dead_letters_at_max_attempts(conn, monkeypatch):
     # With delivery always failing, the event dead-letters after exactly
     # max_attempts tries and is then no longer claimable.
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 5))
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
 
     deliveries = 0
@@ -122,7 +130,7 @@ def test_crash_loop_never_exceeds_max_attempts(conn):
     # Simulate a worker that claims then crashes before FINISH, repeatedly: each
     # loop rewinds next_attempt_at to fake an expired lease. attempts must stop at
     # max_attempts, leaving an orphaned 'delivering' row for the reaper to clean up.
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
 
     claims = 0
@@ -150,12 +158,15 @@ def test_crash_loop_never_exceeds_max_attempts(conn):
 
 
 def test_replay_requeues_a_dead_event(conn):
-    _endpoint, (event_id,) = _seed(conn, 1)
+    customer_id, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute(
         "UPDATE events SET status = 'dead', attempts = 6 WHERE id = %s", (event_id,)
     )
 
-    assert conn.execute(queries.REPLAY, (event_id,)).fetchone()["id"] == event_id
+    assert (
+        conn.execute(queries.REPLAY, (event_id, customer_id)).fetchone()["id"]
+        == event_id
+    )
     row = conn.execute(
         "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
     ).fetchone()
@@ -163,8 +174,8 @@ def test_replay_requeues_a_dead_event(conn):
 
 
 def test_replay_ignores_events_that_are_not_dead(conn):
-    _endpoint, (event_id,) = _seed(conn, 1)
-    assert conn.execute(queries.REPLAY, (event_id,)).fetchone() is None
+    customer_id, _endpoint, (event_id,) = _seed(conn, 1)
+    assert conn.execute(queries.REPLAY, (event_id, customer_id)).fetchone() is None
 
 
 def _attempts(conn, event_id):
@@ -177,7 +188,7 @@ def _attempts(conn, event_id):
 
 def test_attempt_history_is_recorded_per_attempt(conn, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 7))
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
 
     for _ in range(3):
@@ -196,7 +207,7 @@ def test_attempt_history_is_recorded_per_attempt(conn, monkeypatch):
 
 def test_permanent_failure_dead_letters_on_first_attempt(conn, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
-    _endpoint, (event_id,) = _seed(conn, 1)
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
 
     worker.process_one(conn)
 
@@ -210,10 +221,10 @@ def test_permanent_failure_dead_letters_on_first_attempt(conn, monkeypatch):
 
 def test_replay_keeps_attempt_history(conn, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
-    _endpoint, (event_id,) = _seed(conn, 1)
+    customer_id, _endpoint, (event_id,) = _seed(conn, 1)
     worker.process_one(conn)
     assert len(_attempts(conn, event_id)) == 1
 
-    conn.execute(queries.REPLAY, (event_id,))
+    conn.execute(queries.REPLAY, (event_id, customer_id))
 
     assert len(_attempts(conn, event_id)) == 1

@@ -14,10 +14,15 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
+# setdefault, not setenv: never clobber a real compose-provided key, or encrypt
+# (seed) and decrypt (worker) would use different keys within the same test.
+os.environ.setdefault("ENCRYPTION_KEY", "GLiKiVGfadZxy8X4g9WIkprcVhgy-KqHnCnSqBkZQCs=")
+
 from app import db
 
 SCHEMA = (Path(db.__file__).parent / "schema.sql").read_text()
 TEST_DB = "hook_test"
+ADMIN_KEY = "admin-test-key"
 
 
 def _dsn(dbname: str) -> str:
@@ -44,7 +49,7 @@ def test_dsn():
 
 def _truncate(dsn: str) -> None:
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("TRUNCATE events, endpoints RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE events, endpoints, customers RESTART IDENTITY CASCADE")
 
 
 @pytest.fixture
@@ -72,13 +77,13 @@ def connect(test_dsn):
 
 @pytest.fixture
 def client(test_dsn, monkeypatch):
-    """FastAPI TestClient wired to the test DB with a known API key.
+    """FastAPI TestClient wired to the test DB with a known admin key.
 
-    ``app.api`` reads API_KEY at import time and the DB URL at call time, so we
-    set both env vars and (re)import the module before building the client.
+    ``app.api`` reads ADMIN_API_KEY at import time and the DB URL at call time, so
+    we set both env vars and (re)import the module before building the client.
     """
     monkeypatch.setenv("DATABASE_URL", test_dsn)
-    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)
     _truncate(test_dsn)
 
     import app.api as api
@@ -88,3 +93,24 @@ def client(test_dsn, monkeypatch):
 
     with TestClient(api.app) as tc:  # lifespan re-applies the (idempotent) schema
         yield tc
+
+
+def mint_customer(client, name="acme"):
+    """Mint a customer via the admin route and return its one-time API key."""
+    resp = client.post(
+        "/customers", json={"name": name}, headers={"X-API-Key": ADMIN_KEY}
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["api_key"]
+
+
+@pytest.fixture
+def auth(client):
+    """Per-customer auth header for data routes (one freshly minted customer)."""
+    return {"X-API-Key": mint_customer(client)}
+
+
+@pytest.fixture
+def auth2(client):
+    """A second customer's auth header, for cross-customer isolation tests."""
+    return {"X-API-Key": mint_customer(client, name="globex")}

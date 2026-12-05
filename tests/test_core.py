@@ -3,6 +3,7 @@ from app.core import (
     SEND_TIMEOUT,
     backoff_seconds,
     classify,
+    is_blocked_ip,
     next_status,
     sign,
     verify,
@@ -53,3 +54,15 @@ def test_classify_transient_vs_permanent():
 
 def test_send_timeout_is_within_lease():
     assert SEND_TIMEOUT < LEASE_SECONDS
+
+
+def test_is_blocked_ip():
+    assert is_blocked_ip("127.0.0.1")
+    assert is_blocked_ip("10.0.0.1")
+    assert is_blocked_ip("172.16.0.1")
+    assert is_blocked_ip("192.168.1.1")
+    assert is_blocked_ip("169.254.169.254")
+    assert is_blocked_ip("::1")
+    assert is_blocked_ip("not-an-ip")
+    assert not is_blocked_ip("8.8.8.8")
+    assert not is_blocked_ip("1.1.1.1")
