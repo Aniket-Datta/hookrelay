@@ -97,7 +97,7 @@ def test_lease_reclaim_and_stale_finish_is_noop(conn):
     assert current.rowcount == 1
 
 
-def test_failing_delivery_dead_letters_at_max_attempts(conn, monkeypatch):
+def test_failing_delivery_dead_letters_at_max_attempts(conn, rds, monkeypatch):
     # With delivery always failing, the event dead-letters after exactly
     # max_attempts tries and is then no longer claimable.
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 5))
@@ -186,7 +186,7 @@ def _attempts(conn, event_id):
     ).fetchall()
 
 
-def test_attempt_history_is_recorded_per_attempt(conn, monkeypatch):
+def test_attempt_history_is_recorded_per_attempt(conn, rds, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 7))
     _customer, _endpoint, (event_id,) = _seed(conn, 1)
     conn.execute("UPDATE events SET max_attempts = 3 WHERE id = %s", (event_id,))
@@ -205,7 +205,7 @@ def test_attempt_history_is_recorded_per_attempt(conn, monkeypatch):
     assert all(r["duration_ms"] == 7 for r in rows)
 
 
-def test_permanent_failure_dead_letters_on_first_attempt(conn, monkeypatch):
+def test_permanent_failure_dead_letters_on_first_attempt(conn, rds, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
     _customer, _endpoint, (event_id,) = _seed(conn, 1)
 
@@ -219,7 +219,7 @@ def test_permanent_failure_dead_letters_on_first_attempt(conn, monkeypatch):
     assert len(history) == 1 and history[0]["error"] == "permanent: HTTP 404"
 
 
-def test_replay_keeps_attempt_history(conn, monkeypatch):
+def test_replay_keeps_attempt_history(conn, rds, monkeypatch):
     monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 3))
     customer_id, _endpoint, (event_id,) = _seed(conn, 1)
     worker.process_one(conn)
@@ -228,3 +228,121 @@ def test_replay_keeps_attempt_history(conn, monkeypatch):
     conn.execute(queries.REPLAY, (event_id, customer_id))
 
     assert len(_attempts(conn, event_id)) == 1
+
+
+def _seed_endpoint(conn, customer_id, url, n_events):
+    endpoint_id = conn.execute(
+        queries.INSERT_ENDPOINT, (customer_id, url, crypto.encrypt("secret"))
+    ).fetchone()["id"]
+    ids = []
+    for i in range(n_events):
+        row = conn.execute(
+            queries.INSERT_EVENT, (endpoint_id, f"{url}-k{i}", "{}")
+        ).fetchone()
+        ids.append(row["id"])
+    return endpoint_id, ids
+
+
+def test_rate_limited_event_is_postponed_without_consuming_attempt(conn, rds, monkeypatch):
+    # A full bucket postpones the event: it stays pending, keeps attempts at 0,
+    # becomes due later, and send() is never called.
+    monkeypatch.setattr(worker.breaker, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker.ratelimit, "allow", lambda eid: (False, 0.5))
+    called = []
+    monkeypatch.setattr(worker, "send", lambda *a, **k: called.append(a) or (True, 200, None, 1))
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
+
+    assert worker.process_one(conn) is True
+    row = conn.execute(
+        "SELECT status, attempts, next_attempt_at > now() AS later FROM events WHERE id = %s",
+        (event_id,),
+    ).fetchone()
+    assert row["status"] == "pending" and row["attempts"] == 0 and row["later"]
+    assert called == []
+
+
+def test_circuit_open_event_is_postponed(conn, rds, monkeypatch):
+    monkeypatch.setattr(worker.breaker, "allow", lambda eid: (False, 30.0))
+    called = []
+    monkeypatch.setattr(worker, "send", lambda *a, **k: called.append(a) or (True, 200, None, 1))
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
+
+    assert worker.process_one(conn) is True
+    row = conn.execute(
+        "SELECT status, attempts FROM events WHERE id = %s", (event_id,)
+    ).fetchone()
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert called == []
+
+
+def test_transient_failure_records_breaker_failure(conn, rds, monkeypatch):
+    monkeypatch.setattr(worker.breaker, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker.ratelimit, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 500, "HTTP 500", 1))
+    recorded = []
+    monkeypatch.setattr(worker.breaker, "record_failure", lambda eid: recorded.append(eid))
+    monkeypatch.setattr(worker.breaker, "record_success", lambda eid: recorded.append(("ok", eid)))
+    _customer, endpoint_id, (event_id,) = _seed(conn, 1)
+
+    worker.process_one(conn)
+    assert recorded == [endpoint_id]
+
+
+def test_permanent_failure_does_not_touch_breaker(conn, rds, monkeypatch):
+    monkeypatch.setattr(worker.breaker, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker.ratelimit, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (False, 404, "HTTP 404", 1))
+    touched = []
+    monkeypatch.setattr(worker.breaker, "record_failure", lambda eid: touched.append(("fail", eid)))
+    monkeypatch.setattr(worker.breaker, "record_success", lambda eid: touched.append(("ok", eid)))
+    _customer, _endpoint, (event_id,) = _seed(conn, 1)
+
+    worker.process_one(conn)
+    assert touched == []
+    row = conn.execute("SELECT status FROM events WHERE id = %s", (event_id,)).fetchone()
+    assert row["status"] == "dead"
+
+
+def test_success_records_breaker_success(conn, rds, monkeypatch):
+    monkeypatch.setattr(worker.breaker, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker.ratelimit, "allow", lambda eid: (True, 0.0))
+    monkeypatch.setattr(worker, "send", lambda *a, **k: (True, 200, None, 1))
+    recorded = []
+    monkeypatch.setattr(worker.breaker, "record_success", lambda eid: recorded.append(eid))
+    _customer, endpoint_id, (event_id,) = _seed(conn, 1)
+
+    worker.process_one(conn)
+    assert recorded == [endpoint_id]
+
+
+def test_broken_endpoint_does_not_starve_healthy_one(conn, rds, monkeypatch):
+    # Headline Done-when: with a real breaker, a broken endpoint trips open after
+    # a couple of failures and its events get postponed, while the healthy
+    # endpoint keeps delivering every one of its events.
+    monkeypatch.setattr(worker.breaker, "FAIL_THRESHOLD", 2)
+    monkeypatch.setattr(worker.breaker, "COOLDOWN_SECONDS", 60.0)
+    customer_id, broken_id, broken_events = _seed(conn, 0)
+    broken_id, _ = _seed_endpoint(conn, customer_id, "https://broken.example/hook", 5)
+    healthy_id, healthy_events = _seed_endpoint(conn, customer_id, "https://healthy.example/hook", 5)
+
+    def fake_send(url, *a, **k):
+        if "broken" in url:
+            return (False, 500, "HTTP 500", 1)
+        return (True, 200, None, 1)
+
+    monkeypatch.setattr(worker, "send", fake_send)
+
+    for _ in range(100):
+        if not worker.process_one(conn):
+            break
+        conn.execute(
+            "UPDATE events SET next_attempt_at = now() "
+            "WHERE status = 'pending' AND endpoint_id = %s",
+            (healthy_id,),
+        )
+
+    healthy_rows = conn.execute(
+        "SELECT status FROM events WHERE endpoint_id = %s", (healthy_id,)
+    ).fetchall()
+    assert all(r["status"] == "delivered" for r in healthy_rows)
+    assert worker.breaker.allow(broken_id)[0] is False
