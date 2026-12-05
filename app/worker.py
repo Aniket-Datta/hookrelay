@@ -1,7 +1,8 @@
 import logging
 import time
+from datetime import datetime, timezone
 
-from app import db, queries
+from app import crypto, db, queries
 from app.core import backoff_seconds, classify, next_status
 from app.sender import send
 
@@ -9,11 +10,19 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("worker")
 
 
+def _signing_secrets(job) -> list:
+    secrets = [crypto.decrypt(job["secret_current"])]
+    expires_at = job["secret_expires_at"]
+    if job["secret_previous"] and expires_at and expires_at > datetime.now(timezone.utc):
+        secrets.append(crypto.decrypt(job["secret_previous"]))
+    return secrets
+
+
 def process_one(conn) -> bool:
     job = conn.execute(queries.CLAIM).fetchone()
     if not job:
         return False
-    ok, code, error, duration_ms = send(job["url"], job["secret"], job["id"],
+    ok, code, error, duration_ms = send(job["url"], _signing_secrets(job), job["id"],
                                         job["payload"].encode())
     kind = classify(ok, code)
     status = next_status(ok, code, job["attempts"], job["max_attempts"])

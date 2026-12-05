@@ -1,7 +1,27 @@
 """All SQL in one place."""
-from app.core import LEASE_SECONDS
+from app.core import LEASE_SECONDS, ROTATION_GRACE_SECONDS
 
-INSERT_ENDPOINT = "INSERT INTO endpoints (url, secret) VALUES (%s, %s) RETURNING id"
+INSERT_CUSTOMER = "INSERT INTO customers (name, api_key_hash) VALUES (%s, %s) RETURNING id"
+
+GET_CUSTOMER_BY_KEY_HASH = "SELECT id FROM customers WHERE api_key_hash = %s"
+
+INSERT_ENDPOINT = """
+INSERT INTO endpoints (customer_id, url, secret_current) VALUES (%s, %s, %s)
+RETURNING id
+"""
+
+GET_ENDPOINT_FOR_CUSTOMER = "SELECT id FROM endpoints WHERE id = %s AND customer_id = %s"
+
+# Move the live secret into the previous slot and install a new one, keeping the
+# old secret valid until the grace window ends so delivery never signs with a gap.
+ROTATE_SECRET = f"""
+UPDATE endpoints
+SET secret_previous = secret_current,
+    secret_current = %s,
+    secret_expires_at = now() + make_interval(secs => {ROTATION_GRACE_SECONDS})
+WHERE id = %s AND customer_id = %s
+RETURNING id
+"""
 
 INSERT_EVENT = """
 INSERT INTO events (endpoint_id, idempotency_key, payload) VALUES (%s, %s, %s)
@@ -11,8 +31,11 @@ RETURNING id
 
 FIND_EVENT = "SELECT id, payload FROM events WHERE endpoint_id = %s AND idempotency_key = %s"
 
+# Joined to endpoints so an event is only visible to the customer that owns it.
 GET_EVENT = """
-SELECT id, status, attempts, last_status, last_error FROM events WHERE id = %s
+SELECT e.id, e.status, e.attempts, e.last_status, e.last_error
+FROM events e JOIN endpoints p ON p.id = e.endpoint_id
+WHERE e.id = %s AND p.customer_id = %s
 """
 
 # SKIP LOCKED lets many workers claim different rows. For a 'delivering' row,
@@ -32,7 +55,8 @@ WHERE p.id = e.endpoint_id AND e.id = (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING e.id, e.payload, e.attempts, e.max_attempts, p.url, p.secret
+RETURNING e.id, e.payload, e.attempts, e.max_attempts, p.url,
+          p.secret_current, p.secret_previous, p.secret_expires_at
 """
 
 # Matching on attempts stops a slow worker from overwriting a newer claim.
@@ -44,9 +68,10 @@ WHERE id = %s AND attempts = %s AND status = 'delivering'
 """
 
 REPLAY = """
-UPDATE events SET status = 'pending', attempts = 0, next_attempt_at = now()
-WHERE id = %s AND status = 'dead'
-RETURNING id
+UPDATE events e SET status = 'pending', attempts = 0, next_attempt_at = now()
+FROM endpoints p
+WHERE p.id = e.endpoint_id AND e.id = %s AND p.customer_id = %s AND e.status = 'dead'
+RETURNING e.id
 """
 
 # Dead-letter leases abandoned by a crashed worker that already spent their
@@ -74,17 +99,19 @@ LIMIT %(limit)s
 
 # NULL filters fall through, so one query serves all status/endpoint combinations.
 LIST_EVENTS = """
-SELECT id, endpoint_id, status, attempts, last_status, last_error, created_at
-FROM events
-WHERE (%(status)s::text IS NULL OR status = %(status)s::text)
-  AND (%(endpoint_id)s::bigint IS NULL OR endpoint_id = %(endpoint_id)s::bigint)
-  AND id > %(after_id)s
-ORDER BY id
+SELECT e.id, e.endpoint_id, e.status, e.attempts, e.last_status, e.last_error, e.created_at
+FROM events e JOIN endpoints p ON p.id = e.endpoint_id
+WHERE p.customer_id = %(customer_id)s
+  AND (%(status)s::text IS NULL OR e.status = %(status)s::text)
+  AND (%(endpoint_id)s::bigint IS NULL OR e.endpoint_id = %(endpoint_id)s::bigint)
+  AND e.id > %(after_id)s
+ORDER BY e.id
 LIMIT %(limit)s
 """
 
 REPLAY_DEAD = """
-UPDATE events SET status = 'pending', attempts = 0, next_attempt_at = now()
-WHERE endpoint_id = %s AND status = 'dead'
-RETURNING id
+UPDATE events e SET status = 'pending', attempts = 0, next_attempt_at = now()
+FROM endpoints p
+WHERE p.id = e.endpoint_id AND e.endpoint_id = %s AND p.customer_id = %s AND e.status = 'dead'
+RETURNING e.id
 """

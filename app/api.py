@@ -1,15 +1,15 @@
 import hmac
 import json
 import os
-import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, HttpUrl
 
-from app import db, queries
+from app import crypto, db, queries
 
-API_KEY = os.environ["API_KEY"]
+ADMIN_API_KEY = os.environ["ADMIN_API_KEY"]
+MAX_PAYLOAD_BYTES = int(os.environ.get("MAX_PAYLOAD_BYTES", str(1024 * 1024)))
 
 
 @asynccontextmanager
@@ -21,9 +21,22 @@ async def lifespan(_app):
 app = FastAPI(title="HookRelay", lifespan=lifespan)
 
 
-def auth(x_api_key: str = Header()):
-    if not hmac.compare_digest(x_api_key.encode(), API_KEY.encode()):
+def admin_auth(x_api_key: str = Header()):
+    if not hmac.compare_digest(x_api_key.encode(), ADMIN_API_KEY.encode()):
+        raise HTTPException(401, "invalid admin key")
+
+
+def customer_auth(x_api_key: str = Header()) -> int:
+    with db.connect() as conn:
+        row = conn.execute(queries.GET_CUSTOMER_BY_KEY_HASH,
+                           (crypto.hash_key(x_api_key),)).fetchone()
+    if not row:
         raise HTTPException(401, "invalid API key")
+    return row["id"]
+
+
+class CustomerIn(BaseModel):
+    name: str
 
 
 class EndpointIn(BaseModel):
@@ -42,21 +55,45 @@ def health():
     return {"ok": True}
 
 
-@app.post("/endpoints", status_code=201, dependencies=[Depends(auth)])
-def create_endpoint(body: EndpointIn):
-    secret = secrets.token_hex(32)
+@app.post("/customers", status_code=201, dependencies=[Depends(admin_auth)])
+def create_customer(body: CustomerIn):
+    api_key = crypto.mint_token()
     with db.connect() as conn:
-        row = conn.execute(queries.INSERT_ENDPOINT, (str(body.url), secret)).fetchone()
+        row = conn.execute(queries.INSERT_CUSTOMER,
+                           (body.name, crypto.hash_key(api_key))).fetchone()
+    return {"id": row["id"], "api_key": api_key}
+
+
+@app.post("/endpoints", status_code=201)
+def create_endpoint(body: EndpointIn, customer_id: int = Depends(customer_auth)):
+    secret = crypto.mint_token()
+    with db.connect() as conn:
+        row = conn.execute(queries.INSERT_ENDPOINT,
+                           (customer_id, str(body.url), crypto.encrypt(secret))).fetchone()
     return {"id": row["id"], "secret": secret}
 
 
-@app.post("/events", status_code=202, dependencies=[Depends(auth)])
-def create_event(body: EventIn, response: Response,
-                 idempotency_key: str = Header(min_length=1, max_length=200)):
-    payload = json.dumps(body.payload, sort_keys=True, separators=(",", ":"))
+@app.post("/endpoints/{endpoint_id}/rotate-secret")
+def rotate_secret(endpoint_id: int, customer_id: int = Depends(customer_auth)):
+    secret = crypto.mint_token()
     with db.connect() as conn:
-        if not conn.execute("SELECT 1 FROM endpoints WHERE id = %s",
-                            (body.endpoint_id,)).fetchone():
+        row = conn.execute(queries.ROTATE_SECRET,
+                           (crypto.encrypt(secret), endpoint_id, customer_id)).fetchone()
+    if not row:
+        raise HTTPException(404, "endpoint not found")
+    return {"id": row["id"], "secret": secret}
+
+
+@app.post("/events", status_code=202)
+def create_event(body: EventIn, response: Response,
+                 idempotency_key: str = Header(min_length=1, max_length=200),
+                 customer_id: int = Depends(customer_auth)):
+    payload = json.dumps(body.payload, sort_keys=True, separators=(",", ":"))
+    if len(payload.encode()) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(413, "payload too large")
+    with db.connect() as conn:
+        if not conn.execute(queries.GET_ENDPOINT_FOR_CUSTOMER,
+                            (body.endpoint_id, customer_id)).fetchone():
             raise HTTPException(404, "endpoint not found")
         row = conn.execute(queries.INSERT_EVENT,
                            (body.endpoint_id, idempotency_key, payload)).fetchone()
@@ -74,31 +111,32 @@ def _page(rows):
     return {"items": rows, "next_after_id": rows[-1]["id"] if rows else None}
 
 
-@app.get("/events", dependencies=[Depends(auth)])
+@app.get("/events")
 def list_events(status: str | None = None, endpoint_id: int | None = None,
-                after_id: int = 0, limit: int = Query(50, ge=1, le=200)):
-    params = {"status": status, "endpoint_id": endpoint_id,
-              "after_id": after_id, "limit": limit}
+                after_id: int = 0, limit: int = Query(50, ge=1, le=200),
+                customer_id: int = Depends(customer_auth)):
+    params = {"customer_id": customer_id, "status": status,
+              "endpoint_id": endpoint_id, "after_id": after_id, "limit": limit}
     with db.connect() as conn:
         rows = conn.execute(queries.LIST_EVENTS, params).fetchall()
     return _page(rows)
 
 
-@app.get("/events/{event_id}", dependencies=[Depends(auth)])
-def get_event(event_id: int):
+@app.get("/events/{event_id}")
+def get_event(event_id: int, customer_id: int = Depends(customer_auth)):
     with db.connect() as conn:
-        row = conn.execute(queries.GET_EVENT, (event_id,)).fetchone()
+        row = conn.execute(queries.GET_EVENT, (event_id, customer_id)).fetchone()
     if not row:
         raise HTTPException(404, "event not found")
     return row
 
 
-@app.get("/events/{event_id}/attempts", dependencies=[Depends(auth)])
+@app.get("/events/{event_id}/attempts")
 def list_attempts(event_id: int, after_id: int = 0,
-                  limit: int = Query(50, ge=1, le=200)):
+                  limit: int = Query(50, ge=1, le=200),
+                  customer_id: int = Depends(customer_auth)):
     with db.connect() as conn:
-        if not conn.execute("SELECT 1 FROM events WHERE id = %s",
-                            (event_id,)).fetchone():
+        if not conn.execute(queries.GET_EVENT, (event_id, customer_id)).fetchone():
             raise HTTPException(404, "event not found")
         rows = conn.execute(queries.LIST_ATTEMPTS,
                             {"event_id": event_id, "after_id": after_id,
@@ -106,21 +144,21 @@ def list_attempts(event_id: int, after_id: int = 0,
     return _page(rows)
 
 
-@app.post("/events/{event_id}/replay", dependencies=[Depends(auth)])
-def replay(event_id: int):
+@app.post("/events/{event_id}/replay")
+def replay(event_id: int, customer_id: int = Depends(customer_auth)):
     with db.connect() as conn:
-        row = conn.execute(queries.REPLAY, (event_id,)).fetchone()
+        row = conn.execute(queries.REPLAY, (event_id, customer_id)).fetchone()
     if not row:
         raise HTTPException(409, "only dead events can be replayed")
     return {"id": row["id"], "status": "pending"}
 
 
-@app.post("/endpoints/{endpoint_id}/replay-dead", dependencies=[Depends(auth)])
-def replay_dead(endpoint_id: int):
+@app.post("/endpoints/{endpoint_id}/replay-dead")
+def replay_dead(endpoint_id: int, customer_id: int = Depends(customer_auth)):
     with db.connect() as conn:
-        if not conn.execute("SELECT 1 FROM endpoints WHERE id = %s",
-                            (endpoint_id,)).fetchone():
+        if not conn.execute(queries.GET_ENDPOINT_FOR_CUSTOMER,
+                            (endpoint_id, customer_id)).fetchone():
             raise HTTPException(404, "endpoint not found")
-        rows = conn.execute(queries.REPLAY_DEAD, (endpoint_id,)).fetchall()
+        rows = conn.execute(queries.REPLAY_DEAD, (endpoint_id, customer_id)).fetchall()
     ids = [r["id"] for r in rows]
     return {"endpoint_id": endpoint_id, "replayed": len(ids), "ids": ids}
