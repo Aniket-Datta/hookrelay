@@ -12,7 +12,7 @@ flowchart LR
     worker -->|signed HTTP POST<br/>X-HookRelay-*| ep[Customer endpoint]
     ep -->|2xx / non-2xx / error| worker
     worker -->|FINISH: delivered / retry / dead<br/>+ append delivery_attempt| pg
-    worker -.->|rate-limit + circuit-breaker state<br/>fail-open| redis[(Redis)]
+    worker -.->|rate-limit + circuit-breaker state<br/>fail-open or fail-closed| redis[(Redis)]
     api -.->|GET /metrics gauges| prom[Prometheus + Grafana<br/>profile: observability]
     worker -.->|:9001 counters/histogram| prom
 ```
@@ -91,10 +91,10 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full rationale and scaling path; 
 - **SSRF guard:** deliveries resolve the target hostname, reject private/loopback/link-local/metadata addresses, and pin the socket to the validated IP (defeats DNS rebinding). Set `ALLOW_PRIVATE_TARGETS=true` in dev so the in-cluster receiver is reachable.
 - **Secrets at rest:** endpoint signing secrets are encrypted with Fernet (`ENCRYPTION_KEY`); `MultiFernet` supports key rotation.
 - **Payload limit:** requests over `MAX_PAYLOAD_BYTES` (default 1 MiB) are rejected with 413.
-- **Rate limiting:** a per-endpoint token bucket in Redis (`RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, default 50/100) caps delivery rate. A rate-limited event is rescheduled without consuming a retry attempt.
-- **Circuit breaker:** after `CB_FAIL_THRESHOLD` consecutive transient failures (default 5) an endpoint's circuit opens for `CB_COOLDOWN_SECONDS` (default 30); its events are postponed in milliseconds instead of burning a 10s timeout each, so a broken endpoint cannot starve healthy ones. One half-open probe is admitted after cooldown; success closes the circuit, failure re-opens it. Permanent 4xx does not trip it. If Redis is down the limiter and breaker fail open (deliver, warn).
+- **Rate limiting:** a per-endpoint token bucket in Redis (`RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, default 50/100) caps delivery rate. A rate-limited event is rescheduled without consuming a retry attempt. Ingress is also capped per customer on `POST /events` (`INGRESS_RATE_LIMIT_RPS`/`INGRESS_RATE_LIMIT_BURST`, default 500/1000); over-limit requests get `429` with a `Retry-After` header.
+- **Circuit breaker:** after `CB_FAIL_THRESHOLD` consecutive transient failures (default 5) an endpoint's circuit opens for `CB_COOLDOWN_SECONDS` (default 30); its events are postponed in milliseconds instead of burning a 10s timeout each, so a broken endpoint cannot starve healthy ones. One half-open probe is admitted after cooldown; success closes the circuit, failure re-opens it. Permanent 4xx does not trip it. If Redis is down the limiter and breaker default to fail-open (deliver, warn); set `REDIS_FAIL_MODE=closed` to fail-closed instead (postpone by `REDIS_DOWN_RETRY_SECONDS`).
 - **Structured logs:** every log line is a single JSON object (`ts`, `level`, `logger`, `msg` plus context such as `event_id`, `endpoint_id`, `status`, `duration_ms`, `reason`) for easy ingestion.
-- **Metrics:** the API exposes scrape-time gauges at `GET /metrics` (queue depth by status, oldest pending age, open circuits); the worker exposes counters and a delivery-duration histogram on `:9001` (`WORKER_METRICS_PORT`). Success rate, attempts/sec and p50/p95 latency are derived in Grafana.
+- **Metrics:** the API exposes scrape-time gauges at `GET /metrics` (queue depth by status, oldest pending age, open circuits); the worker exposes counters and a delivery-duration histogram on `:9001` (`WORKER_METRICS_PORT`). Success rate, attempts/sec and p50/p95 latency are derived in Grafana. `GET /metrics` is open by default (so the bundled Prometheus can scrape it); set `METRICS_API_KEY` to require it via `X-API-Key` or `Authorization: Bearer`.
 - **Schema migrations:** the schema is owned by Alembic migrations run by a one-shot `migrate` service; the API no longer mutates the schema at startup.
 - **Connection pooling:** the API and worker use `psycopg_pool` (`DB_POOL_MIN`/`DB_POOL_MAX`), which also gives automatic reconnection.
 - **Graceful shutdown:** the worker traps `SIGTERM`/`SIGINT`, finishes the in-flight attempt, and exits cleanly within its 15s stop grace (a fence-guarded `FINISH` plus the 30s lease make this safe).
@@ -127,8 +127,8 @@ docker compose --profile load run --rm -e LOAD_EVENTS=3000 -e LOAD_ENDPOINTS=5 \
 ```
 
 ## Known limits
-- `GET /metrics` is unauthenticated and there is no ingress rate limit on `POST /events`.
-- Redis limiter/breaker fail open: if Redis is down, deliveries proceed unthrottled.
+- `GET /metrics` is open by default (opt-in auth via `METRICS_API_KEY`) so the bundled Prometheus can scrape it without credentials.
+- Redis limiter/breaker default to fail-open: if Redis is down, deliveries proceed unthrottled unless `REDIS_FAIL_MODE=closed`.
 - Throughput is a single-host relative baseline, not a tuned datacenter benchmark.
 - At-least-once by design, so receivers must de-duplicate on `X-HookRelay-Event-Id`; sustained thousands/sec would hit Postgres tuple-bloat limits ([`docs/DESIGN.md`](docs/DESIGN.md) covers the switch-over points).
 
@@ -136,4 +136,4 @@ docker compose --profile load run --rm -e LOAD_EVENTS=3000 -e LOAD_ENDPOINTS=5 \
 Measured on a single laptop (Intel i5-1135G7, 4C/8T), everything in Docker Compose:
 - Built an at-least-once webhook delivery service on **PostgreSQL-as-queue** (`FOR UPDATE SKIP LOCKED` claims under a 30s lease with fence tokens), scaling **45 → 116 events/s** as workers went 1 → 5 and cutting p95 delivery delay **52.6 s → 11.9 s**.
 - Proved correctness under failure: killing a worker mid-flood and restarting Postgres under load delivered **every event (0 lost)** with exactly the designed 2 duplicate redeliveries; transient `500`s retried with jittered backoff and dead-lettered after 6 attempts.
-- Shipped it production-shaped — HMAC-signed deliveries, Fernet-encrypted secrets with rotation, SSRF guard with DNS-rebinding protection, Redis circuit breaker + token-bucket rate limiter (fail-open), structured JSON logs, and Prometheus/Grafana observability.
+- Shipped it production-shaped — HMAC-signed deliveries, Fernet-encrypted secrets with rotation, SSRF guard with DNS-rebinding protection, Redis circuit breaker + token-bucket rate limiter (configurable fail-open/closed) with per-customer ingress limiting, structured JSON logs, and Prometheus/Grafana observability.
