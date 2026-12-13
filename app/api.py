@@ -1,12 +1,13 @@
 import hmac
 import json
+import math
 import os
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, HttpUrl
 
-from app import crypto, db, logging_config, metrics, queries
+from app import crypto, db, logging_config, metrics, queries, ratelimit
 
 logging_config.configure()
 
@@ -99,6 +100,10 @@ def rotate_secret(endpoint_id: int, customer_id: int = Depends(customer_auth)):
 def create_event(body: EventIn, response: Response,
                  idempotency_key: str = Header(min_length=1, max_length=200),
                  customer_id: int = Depends(customer_auth)):
+    allowed, retry_after = ratelimit.allow_ingress(customer_id)
+    if not allowed:
+        raise HTTPException(429, "rate limit exceeded",
+                            headers={"Retry-After": str(max(1, math.ceil(retry_after)))})
     payload = json.dumps(body.payload, sort_keys=True, separators=(",", ":"))
     if len(payload.encode()) > MAX_PAYLOAD_BYTES:
         raise HTTPException(413, "payload too large")
