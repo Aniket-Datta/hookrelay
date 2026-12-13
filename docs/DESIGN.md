@@ -2,9 +2,7 @@
 
 This note explains *why* HookRelay is built the way it is: why PostgreSQL is the
 queue, what "at-least-once" actually buys you, and where this design breaks and
-what you would switch to. For the file-by-file map see
-[`ARCHITECTURE.md`](ARCHITECTURE.md); for measured numbers see
-[`RESULTS.md`](RESULTS.md).
+what you would switch to. For measured numbers see [`RESULTS.md`](RESULTS.md).
 
 ## 1. Why PostgreSQL as the queue
 
