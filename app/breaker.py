@@ -3,7 +3,7 @@
 State lives in a Redis hash cb:{endpoint_id} so that, across many workers, the
 half-open state admits exactly one probe. Only transient failures trip it; a
 permanent 4xx dead-letters its single event without opening the circuit.
-If Redis is down we fail open.
+If Redis is down the outcome follows REDIS_FAIL_MODE (see redis_client).
 """
 
 import os
@@ -83,7 +83,7 @@ def _key(endpoint_id):
 
 
 def allow(endpoint_id):
-    """Return (allowed, retry_after_seconds). Fails open if Redis is down."""
+    """Return (allowed, retry_after_seconds). Fail policy follows REDIS_FAIL_MODE."""
     global _allow_script
     now_ms = int(time.time() * 1000)
     try:
@@ -97,8 +97,7 @@ def allow(endpoint_id):
         )
         return bool(allowed), float(retry_after_ms) / 1000.0
     except redis.RedisError as exc:
-        redis_client.warn_down(exc)
-        return True, 0.0
+        return redis_client.on_unavailable(exc)
 
 
 def record_failure(endpoint_id):
