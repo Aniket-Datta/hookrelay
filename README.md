@@ -2,6 +2,10 @@
 
 Accepts events over HTTP and delivers them as signed webhooks, retrying when the receiver fails.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="HookRelay reliability demo: failure -> retry -> dead -> replay -> recovery">
+</p>
+
 ## Architecture
 
 ```mermaid
