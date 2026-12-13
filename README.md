@@ -66,5 +66,27 @@ docker compose --profile observability up -d
 - Grafana: http://localhost:3000 (anonymous admin) — provisioned "HookRelay" dashboard shows a receiver outage (queue depth climbs, circuit opens) and recovery (delivered climbs).
 - Prometheus: http://localhost:9090 — scrapes the API and worker.
 
+## Load & failure testing
+Measured on a single laptop (Intel i5-1135G7, 4C/8T) with everything in Docker Compose; see [`docs/RESULTS.md`](docs/RESULTS.md) for machine specs, settings, method, and raw artifacts (`docs/audit-*.json`, `docs/load-*.txt`). Throughput and delivery-delay percentiles come from the database (the source of truth), not the load generator.
+
+| workers | throughput (ev/s) | p50 delay (s) | p95 delay (s) | duplicates | lost |
+|--------:|------------------:|--------------:|--------------:|-----------:|-----:|
+| 1 | 45.1 | 27.115 | 52.589 | 0 | 0 |
+| 3 | 93.2 | 11.619 | 18.909 | 0 | 0 |
+| 5 | 115.9 | 6.141 | 11.899 | 0 | 0 |
+
+- **Correctness under chaos:** killing a worker mid-flood and restarting Postgres under load delivered every event (**lost = 0**); the dead worker's two in-flight leases expired, were reaped, and were redelivered — exactly **2 duplicates**, the designed at-least-once outcome.
+- **Retries & dead-letter:** at `FAIL_RATE=0.5`, transient `500`s retried with backoff and events whose 6 attempts all failed moved to `dead` — nothing lost, nothing retried forever.
+- **Tuned fix:** shrinking the worker idle-poll slice (100 ms → 10 ms) improved 3-worker throughput 93.2 → 96.5 ev/s and cut p95 delay 18.9 → 16.6 s.
+
+The load generator lives behind a compose profile so CI never runs it:
+```bash
+docker compose --profile load run --rm -e LOAD_EVENTS=3000 -e LOAD_ENDPOINTS=5 \
+  load locust -f locustfile.py --headless -u 30 -r 30 --run-time 5m --host http://api:8000
+```
+
 ## Known limits / next steps
-- Load test: throughput, p95 delivery delay, worker-kill recovery
+- `GET /metrics` is unauthenticated and there is no ingress rate limit on `POST /events`.
+- Redis limiter/breaker fail open: if Redis is down, deliveries proceed unthrottled.
+- Throughput is a single-host relative baseline, not a tuned datacenter benchmark.
+- Phase 7 (release): architecture diagram, `docs/DESIGN.md`, a recorded demo, and tag `v1.0`.

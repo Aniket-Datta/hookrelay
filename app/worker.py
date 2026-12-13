@@ -88,11 +88,10 @@ def reap_expired(conn) -> int:
 
 
 def _idle_sleep():
-    # Short slices so a shutdown signal is honoured within ~0.1s even while idle.
     for _ in range(10):
         if _stop:
             return
-        time.sleep(0.1)
+        time.sleep(0.01)
 
 
 def main():

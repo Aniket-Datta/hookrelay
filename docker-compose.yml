@@ -76,7 +76,18 @@ services:
     <<: *app
     command: ["python", "receiver/receiver.py"]
     environment:
-      FAIL_RATE: "0.5"
+      FAIL_RATE: ${FAIL_RATE:-0.5}
+
+  load:
+    build: ./load
+    profiles: [load]
+    environment:
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?set it in .env}
+      LOAD_API_HOST: ${LOAD_API_HOST:-http://api:8000}
+      LOAD_RECEIVER_URL: ${LOAD_RECEIVER_URL:-http://receiver:9000}
+      LOAD_ENDPOINTS: ${LOAD_ENDPOINTS:-5}
+    depends_on:
+      api: {condition: service_healthy}
 
   prometheus:
     image: prom/prometheus:v2.55.1
