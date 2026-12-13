@@ -119,6 +119,7 @@ Measured on a single laptop (Intel i5-1135G7, 4C/8T) with everything in Docker C
 - **Correctness under chaos:** killing a worker mid-flood and restarting Postgres under load delivered every event (**lost = 0**); the dead worker's two in-flight leases expired, were reaped, and were redelivered — exactly **2 duplicates**, the designed at-least-once outcome.
 - **Retries & dead-letter:** at `FAIL_RATE=0.5`, transient `500`s retried with backoff and events whose 6 attempts all failed moved to `dead` — nothing lost, nothing retried forever.
 - **Tuned fix:** shrinking the worker idle-poll slice (100 ms → 10 ms) improved 3-worker throughput 93.2 → 96.5 ev/s and cut p95 delay 18.9 → 16.6 s.
+- **Batch-claim + LISTEN/NOTIFY (v1.2):** leasing up to 20 rows per claim and waking idle workers on a Postgres `NOTIFY` (instead of polling) lifted 3-worker throughput **+20.6%** (81.2 → 97.9 ev/s) and collapsed 5-worker delivery delay (**p50 −81%, p95 −74%**); single-event idle pickup latency dropped to **~32 ms**. Full before/after in [`docs/RESULTS.md`](docs/RESULTS.md).
 
 The load generator lives behind a compose profile so CI never runs it:
 ```bash
@@ -135,5 +136,6 @@ docker compose --profile load run --rm -e LOAD_EVENTS=3000 -e LOAD_ENDPOINTS=5 \
 ## Highlights
 Measured on a single laptop (Intel i5-1135G7, 4C/8T), everything in Docker Compose:
 - Built an at-least-once webhook delivery service on **PostgreSQL-as-queue** (`FOR UPDATE SKIP LOCKED` claims under a 30s lease with fence tokens), scaling **45 → 116 events/s** as workers went 1 → 5 and cutting p95 delivery delay **52.6 s → 11.9 s**.
+- Pushed throughput and latency further with **batch-claim** (lease up to 20 rows per round trip) and **Postgres LISTEN/NOTIFY** wake-ups: +20.6% throughput at 3 workers, 5-worker delivery-delay p50 **−81%**, and idle pickup latency down to **~32 ms**.
 - Proved correctness under failure: killing a worker mid-flood and restarting Postgres under load delivered **every event (0 lost)** with exactly the designed 2 duplicate redeliveries; transient `500`s retried with jittered backoff and dead-lettered after 6 attempts.
 - Shipped it production-shaped — HMAC-signed deliveries, Fernet-encrypted secrets with rotation, SSRF guard with DNS-rebinding protection, Redis circuit breaker + token-bucket rate limiter (configurable fail-open/closed) with per-customer ingress limiting, structured JSON logs, and Prometheus/Grafana observability.

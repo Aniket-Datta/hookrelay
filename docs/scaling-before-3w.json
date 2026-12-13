@@ -1,0 +1,15 @@
+{
+  "total_events": 3029,
+  "by_status": {
+    "delivered": 3029
+  },
+  "delivered": 3029,
+  "dead": 0,
+  "received_total": 3029,
+  "duplicates": 0,
+  "lost": 0,
+  "throughput_per_s": 81.2,
+  "window_s": 37.32,
+  "p50_delay_s": 12.035,
+  "p95_delay_s": 18.759
+}
