@@ -13,6 +13,7 @@ logging_config.configure()
 
 ADMIN_API_KEY = os.environ["ADMIN_API_KEY"]
 MAX_PAYLOAD_BYTES = int(os.environ.get("MAX_PAYLOAD_BYTES", str(1024 * 1024)))
+METRICS_API_KEY = os.environ.get("METRICS_API_KEY") or None
 
 _METRICS_REGISTRY = metrics.api_registry()
 
@@ -41,6 +42,18 @@ def customer_auth(x_api_key: str = Header()) -> int:
     return row["id"]
 
 
+def metrics_auth(authorization: str | None = Header(default=None),
+                 x_api_key: str | None = Header(default=None)):
+    if METRICS_API_KEY is None:
+        return
+    presented = x_api_key
+    if presented is None and authorization and authorization.startswith("Bearer "):
+        presented = authorization[len("Bearer "):]
+    if presented is None or not hmac.compare_digest(presented.encode(),
+                                                     METRICS_API_KEY.encode()):
+        raise HTTPException(401, "invalid metrics key")
+
+
 class CustomerIn(BaseModel):
     name: str
 
@@ -61,7 +74,7 @@ def health():
     return {"ok": True}
 
 
-@app.get("/metrics")
+@app.get("/metrics", dependencies=[Depends(metrics_auth)])
 def prometheus_metrics():
     return Response(metrics.render(_METRICS_REGISTRY),
                     media_type=metrics.CONTENT_TYPE_LATEST)
