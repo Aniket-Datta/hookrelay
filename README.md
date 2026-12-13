@@ -2,6 +2,27 @@
 
 Accepts events over HTTP and delivers them as signed webhooks, retrying when the receiver fails.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    client[Client] -->|POST /events| api[API<br/>FastAPI]
+    api -->|INSERT event<br/>status=pending| pg[(PostgreSQL<br/>the queue)]
+    worker[Worker pool<br/>scale N] -->|CLAIM<br/>FOR UPDATE SKIP LOCKED<br/>30s lease| pg
+    worker -->|signed HTTP POST<br/>X-HookRelay-*| ep[Customer endpoint]
+    ep -->|2xx / non-2xx / error| worker
+    worker -->|FINISH: delivered / retry / dead<br/>+ append delivery_attempt| pg
+    worker -.->|rate-limit + circuit-breaker state<br/>fail-open| redis[(Redis)]
+    api -.->|GET /metrics gauges| prom[Prometheus + Grafana<br/>profile: observability]
+    worker -.->|:9001 counters/histogram| prom
+```
+
+The event row **is** the message — one `INSERT` enqueues and audits it in a single
+transaction, and workers claim due rows contention-free with `FOR UPDATE SKIP
+LOCKED` under a 30-second lease. See [`docs/DESIGN.md`](docs/DESIGN.md) for the
+rationale, the at-least-once guarantee, and the scaling path (where this breaks
+and what you'd switch to).
+
 ## Run
 ```bash
 cp .env.example .env        # set POSTGRES_PASSWORD, ADMIN_API_KEY, ENCRYPTION_KEY
@@ -38,7 +59,27 @@ docker compose logs -f worker receiver
 docker compose up -d --scale worker=3
 ```
 
+## Example flow: failure → retry → dead → replay → recovery
+With the fake receiver failing every delivery (`FAIL_RATE=1`), one event walks the
+whole reliability path. `scripts/demo.sh` runs it end to end against a running stack:
+```bash
+docker compose up -d --build
+./scripts/demo.sh        # mints a customer, forces failures, then recovers the endpoint
+```
+What you observe:
+1. **Send** — `POST /events` returns `202`; the event is `pending`.
+2. **Retry** — the worker delivers, the receiver returns `500`, so the event goes
+   back to `pending` with `next_attempt_at` pushed out by jittered backoff. Each try
+   appends a row to `/events/{id}/attempts`.
+3. **Dead** — after 6 failed attempts the event is `dead` (visible via
+   `GET /events?status=dead`); it is retained, not dropped.
+4. **Replay & recovery** — set the receiver healthy (`FAIL_RATE=0`), then
+   `POST /endpoints/{id}/replay-dead`; the worker redelivers and the event becomes
+   `delivered`. The full timeline — every 500, every backoff, the final 200 — stays
+   in the attempts log.
+
 ## Design
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full rationale and scaling path; the highlights:
 - **PostgreSQL as the queue:** the event is stored and queued in one write. Workers claim rows with `FOR UPDATE SKIP LOCKED`.
 - **At-least-once delivery:** a crash after sending can cause a repeat, so receivers should de-duplicate on `X-HookRelay-Event-Id`.
 - **Crash recovery:** a claim is a 30 second lease.
@@ -85,8 +126,14 @@ docker compose --profile load run --rm -e LOAD_EVENTS=3000 -e LOAD_ENDPOINTS=5 \
   load locust -f locustfile.py --headless -u 30 -r 30 --run-time 5m --host http://api:8000
 ```
 
-## Known limits / next steps
+## Known limits
 - `GET /metrics` is unauthenticated and there is no ingress rate limit on `POST /events`.
 - Redis limiter/breaker fail open: if Redis is down, deliveries proceed unthrottled.
 - Throughput is a single-host relative baseline, not a tuned datacenter benchmark.
-- Phase 7 (release): architecture diagram, `docs/DESIGN.md`, a recorded demo, and tag `v1.0`.
+- At-least-once by design, so receivers must de-duplicate on `X-HookRelay-Event-Id`; sustained thousands/sec would hit Postgres tuple-bloat limits ([`docs/DESIGN.md`](docs/DESIGN.md) covers the switch-over points).
+
+## Highlights
+Measured on a single laptop (Intel i5-1135G7, 4C/8T), everything in Docker Compose:
+- Built an at-least-once webhook delivery service on **PostgreSQL-as-queue** (`FOR UPDATE SKIP LOCKED` claims under a 30s lease with fence tokens), scaling **45 → 116 events/s** as workers went 1 → 5 and cutting p95 delivery delay **52.6 s → 11.9 s**.
+- Proved correctness under failure: killing a worker mid-flood and restarting Postgres under load delivered **every event (0 lost)** with exactly the designed 2 duplicate redeliveries; transient `500`s retried with jittered backoff and dead-lettered after 6 attempts.
+- Shipped it production-shaped — HMAC-signed deliveries, Fernet-encrypted secrets with rotation, SSRF guard with DNS-rebinding protection, Redis circuit breaker + token-bucket rate limiter (fail-open), structured JSON logs, and Prometheus/Grafana observability.
