@@ -59,6 +59,26 @@ RETURNING e.id, e.endpoint_id, e.payload, e.attempts, e.max_attempts, p.url,
           p.secret_current, p.secret_previous, p.secret_expires_at
 """
 
+# Batch variant of CLAIM: one round trip leases up to %s due rows instead of one,
+# cutting per-event claim overhead under load. SKIP LOCKED still keeps workers off
+# each other's rows, so a batch of N is split across whichever workers get there.
+CLAIM_BATCH = f"""
+UPDATE events e
+SET status = 'delivering', attempts = e.attempts + 1,
+    next_attempt_at = now() + make_interval(secs => {LEASE_SECONDS})
+FROM endpoints p
+WHERE p.id = e.endpoint_id AND e.id IN (
+    SELECT id FROM events
+    WHERE status IN ('pending', 'delivering') AND next_attempt_at <= now()
+          AND attempts < max_attempts
+    ORDER BY next_attempt_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT %s
+)
+RETURNING e.id, e.endpoint_id, e.payload, e.attempts, e.max_attempts, p.url,
+          p.secret_current, p.secret_previous, p.secret_expires_at
+"""
+
 # Undo the claim's speculative attempt increment: a rate-limit/open-circuit
 # postpone is not a delivery attempt. Fence on attempts so a stale worker that
 # lost its lease cannot rewind a newer claim.

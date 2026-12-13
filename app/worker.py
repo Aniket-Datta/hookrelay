@@ -14,6 +14,8 @@ log = logging.getLogger("worker")
 
 _stop = False
 
+CLAIM_BATCH_SIZE = int(os.environ.get("CLAIM_BATCH_SIZE", "20"))
+
 
 def _request_stop(signum, _frame):
     global _stop
@@ -38,10 +40,7 @@ def _postpone(conn, job, delay_seconds, reason):
              "retry_in_s": delay})
 
 
-def process_one(conn) -> bool:
-    job = conn.execute(queries.CLAIM).fetchone()
-    if not job:
-        return False
+def _deliver(conn, job):
     endpoint_id = job["endpoint_id"]
     # Gate before spending a network attempt: an open circuit or an empty token
     # bucket reschedules the event without counting it as a delivery attempt.
@@ -76,7 +75,17 @@ def process_one(conn) -> bool:
     log.info("delivery attempt", extra={"event_id": job["id"],
              "endpoint_id": endpoint_id, "attempt_no": job["attempts"],
              "status": status, "http": code, "duration_ms": duration_ms})
-    return True
+
+
+def process_batch(conn, batch_size) -> int:
+    jobs = conn.execute(queries.CLAIM_BATCH, (batch_size,)).fetchall()
+    for job in jobs:
+        _deliver(conn, job)
+    return len(jobs)
+
+
+def process_one(conn) -> bool:
+    return process_batch(conn, 1) > 0
 
 
 def reap_expired(conn) -> int:
@@ -109,7 +118,7 @@ def main():
                     if now - last_reap >= 1.0:
                         reap_expired(conn)
                         last_reap = now
-                    if not process_one(conn):
+                    if process_batch(conn, CLAIM_BATCH_SIZE) == 0:
                         _idle_sleep()
         except Exception:
             if _stop:
