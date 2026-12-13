@@ -26,3 +26,12 @@ def test_fail_open_when_redis_down(monkeypatch, caplog):
         assert ratelimit.allow(3) == (True, 0.0)
     assert any("failing open" in r.message for r in caplog.records)
     redis_client._client = None
+
+
+def test_fail_closed_when_redis_down(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    monkeypatch.setattr(redis_client, "FAIL_OPEN", False)
+    monkeypatch.setattr(redis_client, "DOWN_RETRY_SECONDS", 7.0)
+    redis_client._client = None
+    assert ratelimit.allow(3) == (False, 7.0)
+    redis_client._client = None

@@ -89,6 +89,27 @@ def test_same_key_different_payload_conflicts(client, auth):
     assert clash.status_code == 409
 
 
+def test_ingress_rate_limit_returns_429(client, auth, rds, monkeypatch):
+    from app import ratelimit
+
+    monkeypatch.setattr(ratelimit, "INGRESS_RATE", 1)
+    monkeypatch.setattr(ratelimit, "INGRESS_BURST", 2)
+    endpoint_id = _make_endpoint(client, auth)
+
+    def post(key):
+        return client.post(
+            "/events",
+            json={"endpoint_id": endpoint_id, "payload": {"a": 1}},
+            headers={**auth, "Idempotency-Key": key},
+        )
+
+    assert post("i1").status_code == 202
+    assert post("i2").status_code == 202
+    throttled = post("i3")
+    assert throttled.status_code == 429
+    assert throttled.headers.get("Retry-After")
+
+
 def test_payload_too_large_is_rejected(client, auth, monkeypatch):
     import app.api as api
 

@@ -42,3 +42,12 @@ def test_fail_open_when_redis_down(monkeypatch):
     breaker.record_failure(9)
     breaker.record_success(9)
     redis_client._client = None
+
+
+def test_fail_closed_when_redis_down(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+    monkeypatch.setattr(redis_client, "FAIL_OPEN", False)
+    monkeypatch.setattr(redis_client, "DOWN_RETRY_SECONDS", 7.0)
+    redis_client._client = None
+    assert breaker.allow(9) == (False, 7.0)
+    redis_client._client = None
