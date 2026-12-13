@@ -15,6 +15,7 @@ log = logging.getLogger("worker")
 _stop = False
 
 CLAIM_BATCH_SIZE = int(os.environ.get("CLAIM_BATCH_SIZE", "20"))
+IDLE_TIMEOUT = float(os.environ.get("IDLE_TIMEOUT_SECONDS", "1.0"))
 
 
 def _request_stop(signum, _frame):
@@ -103,11 +104,20 @@ def _idle_sleep():
         time.sleep(0.01)
 
 
+def _wait_for_event(listen_conn, timeout):
+    if _stop:
+        return
+    for _ in listen_conn.notifies(timeout=timeout, stop_after=1):
+        break
+
+
 def main():
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     metrics.start_worker_server(int(os.environ.get("WORKER_METRICS_PORT", "9001")))
     pool = db.get_pool()
+    listen_conn = db.connect()
+    listen_conn.execute("LISTEN events_ready")
     last_reap = 0.0
     log.info("worker started")
     while not _stop:
@@ -119,12 +129,13 @@ def main():
                         reap_expired(conn)
                         last_reap = now
                     if process_batch(conn, CLAIM_BATCH_SIZE) == 0:
-                        _idle_sleep()
+                        _wait_for_event(listen_conn, IDLE_TIMEOUT)
         except Exception:
             if _stop:
                 break
             log.exception("worker error, reconnecting")
             time.sleep(3)
+    listen_conn.close()
     db.close_pool()
     log.info("worker stopped")
 
